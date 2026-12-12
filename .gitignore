@@ -1,0 +1,24 @@
+# app da dong goi: dang o muc Releases
+/PODVideoTool/
+*.zip
+*.zip.new
+/build/
+/dist/
+# file nang, xem README de tai
+/src/ffmpeg/
+*.pt
+# file tam
+__pycache__/
+*.pyc
+# khong bao gio dua clip, nhac, video len
+*.mp4
+*.mov
+*.m4v
+*.mkv
+*.webm
+*.mp3
+*.m4a
+*.wav
+*.aac
+*.ogg
+*.flac
