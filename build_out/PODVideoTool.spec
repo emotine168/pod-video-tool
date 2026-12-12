@@ -3,7 +3,7 @@ import os
 from PyInstaller.utils.hooks import collect_data_files
 
 SRC = os.path.abspath(os.path.join(SPECPATH, '..', 'src'))
-datas = [(os.path.join(SRC, d), d) for d in ('fonts', 'models', 'ffmpeg')]
+datas = [(os.path.join(SRC, d), d) for d in ('fonts', 'models', 'ffmpeg', 'effects')]
 datas += collect_data_files('whisper')
 
 

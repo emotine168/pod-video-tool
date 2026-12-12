@@ -5,8 +5,11 @@
 ## Tính năng
 
 - Tự cắt clip intro dài thành nhiều đoạn 8–18 giây, kết thúc khi đã nói hết câu.
+- Ưu tiên đoạn hình đẹp, tránh đoạn đứng hình và tránh dính cảnh khác ở hai đầu.
+- 40 kiểu chuyển cảnh, trong đó 26 kiểu chạy trên card đồ họa (OpenCL); máy không hỗ trợ thì tự dùng kiểu thay thế.
 - Ghép mỗi clip sản phẩm với tất cả đoạn intro, mỗi video một bộ hiệu ứng riêng.
 - Chọn nhạc cho từng video; nhạc chỉ vào sau khi nhân vật nói xong.
+- Tự tìm đoạn nhạc nổi bật trong cả bài, cắt đúng nhịp, cho cao trào rơi vào lúc sản phẩm hiện ra; nhạc ngắn được nối vòng mềm.
 - Tìm và xoá logo cố định, giữ trọn khuôn mặt trong khung.
 - Chừa chỗ phía trên để tự chèn hook, hoặc bật để tool gắn chữ.
 - Chạy trên máy, không cần mạng.
@@ -24,12 +27,13 @@ pip install -r requirements.txt
 python src/app.py
 ```
 
-Hai thành phần nặng không nằm trong kho này:
+Ba thành phần nặng không nằm trong kho này:
 
 | Thành phần | Cách lấy |
 |---|---|
 | FFmpeg | Tải bản Windows từ [ffmpeg.org](https://ffmpeg.org/download.html), đặt `ffmpeg.exe` và `ffprobe.exe` vào `src/ffmpeg/` |
 | Whisper `base.pt` | Tự tải ở lần chạy đầu. Muốn chạy không cần mạng hoặc đóng gói thì chép `%USERPROFILE%\.cache\whisper\base.pt` vào `src/models/` |
+| Bộ chấm điểm hình | Chạy `python src/get_look_model.py` một lần (tải khoảng 340 MB). Thiếu thì tool vẫn chạy, chỉ không chấm điểm hình đẹp |
 
 ## Cấu trúc một dự án video
 
@@ -44,7 +48,7 @@ Chạy bằng dòng lệnh: `python src/batch_videos.py "<thư mục dự án>" 
 
 ## Đóng gói
 
-Đặt đủ FFmpeg và `base.pt` như trên, rồi chạy:
+Đặt đủ ba thành phần như trên, rồi chạy:
 
 ```
 pyinstaller --noconfirm build_out/PODVideoTool.spec
@@ -56,10 +60,13 @@ pyinstaller --noconfirm build_out/PODVideoTool.spec
 |---|---|
 | `src/app.py` | Giao diện |
 | `src/batch_videos.py` | Lập danh sách video, chọn hiệu ứng và nhạc |
+| `src/music_pick.py` | Tìm đoạn nhạc nổi bật, cắt đúng nhịp, nối vòng |
 | `src/build_video.py` | Phân tích clip và dựng một video |
+| `src/effects/transitions.cl` | 26 chuyển cảnh chạy trên card đồ họa |
+| `src/get_look_model.py` | Tạo file mô hình chấm điểm hình |
 
 ## Thành phần bên thứ ba
 
-Whisper (MIT), OpenCV và mô hình SFace (Apache 2.0), mô hình YuNet (MIT), phông Montserrat (SIL OFL 1.1, xem `src/fonts/OFL.txt`), FFmpeg (GPL/LGPL tuỳ bản dựng).
+Whisper (MIT), CLIP ViT-B/32 (MIT), LAION aesthetic predictor (MIT), chuyển cảnh tham khảo [GL Transitions](https://gl-transitions.com) (MIT), OpenCV và mô hình SFace (Apache 2.0), mô hình YuNet (MIT), phông Montserrat (SIL OFL 1.1, xem `src/fonts/OFL.txt`), FFmpeg (GPL/LGPL tuỳ bản dựng).
 
 Chỉ dùng clip, nhạc và hình ảnh bạn có quyền sử dụng.

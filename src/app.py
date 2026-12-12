@@ -2,7 +2,7 @@
 
 Chay: python app.py   (hoac PODVideoTool.exe sau khi dong goi)
 """
-import filecmp, json, os, queue, shutil, subprocess, sys, threading, time, traceback
+import filecmp, json, os, queue, re, shutil, subprocess, sys, tempfile, threading, time, traceback
 from collections import Counter
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
@@ -15,6 +15,13 @@ VN = {  # ten hieu ung hien trong danh sach
     "zoom_in": "phóng to", "circle_open": "mở tròn", "radial": "quét tròn", "slide_up": "trượt lên",
     "slide_left": "trượt trái", "blur": "nhoè", "wind": "gió", "distance": "biến ảnh",
     "fade_grays": "mờ xám", "wipe_soft": "quét mềm",
+    "whip_left": "lia trái", "whip_right": "lia phải", "whip_up": "lia lên", "whip_down": "lia xuống",
+    "zoom_through": "zoom xuyên", "zoom_pull": "zoom lùi", "spin_zoom": "xoay tít", "shake_cut": "rung lắc",
+    "flash_zoom": "chớp sáng", "light_leak": "nắng loá", "light_sweep": "vệt sáng", "glitch_blocks": "nhiễu khối",
+    "page_turn": "lật trang", "paper_tear": "xé giấy", "burn_edge": "cháy giấy", "ink_bleed": "loang mực",
+    "glass_shatter": "kính vỡ", "cube": "xoay khối", "doorway": "mở cửa", "slices": "cắt lát",
+    "slash": "chém chéo", "water_ripple": "gợn nước", "defocus": "mất nét", "push_layer": "đẩy lớp",
+    "iris_glow": "vòng sáng", "cross_warp": "uốn cong",
 }
 VN_FX = {"none": "", "glow": "toả sáng", "grain": "hạt phim", "sweep": "vệt sáng lướt", "sparkle": "hạt sáng",
          "corner_light": "nắng góc", "frame": "viền trắng", "card": "khung ảnh"}
@@ -24,6 +31,12 @@ VN_MOVE = {"settle": "lùi nhẹ", "push_in": "tiến gần", "pull_out": "lùi 
 
 def mmss(t):
     return f"{int(t) // 60}:{int(t) % 60:02d}"
+
+
+def read_time(s):
+    """'75', '75,5' hoac '1:15' -> giay; khong hop le -> None."""
+    m = re.fullmatch(r"(?:(\d{1,3}):)?(\d{1,4}(?:[.,]\d+)?)", s.strip())
+    return int(m[1] or 0) * 60 + float(m[2].replace(",", ".")) if m else None
 
 
 FOLDERS = ("1_intro", "2_san_pham", "3_nhac", "4_video_xuat")
@@ -45,6 +58,7 @@ if os.name == "nt":
 
 import batch_videos  # noqa: E402  (sau khi da chinh PATH/Popen)
 import build_video   # noqa: E402
+import music_pick    # noqa: E402
 
 
 class LogStream:
@@ -92,6 +106,8 @@ class App(tk.Tk):
         self.worker = None
         self.need_refresh = False
         self.bad = set()
+        self.keep = None        # dong dang chon, chon lai sau khi phan tich xong
+        self.sample = None      # doan nhac dang nghe thu
         self.stop_flag = threading.Event()
         self.settings = load_settings()
         sys.stdout = sys.stderr = LogStream(self.q)
@@ -145,6 +161,19 @@ class App(tk.Tk):
         ttk.Entry(own, textvariable=self.own).pack(side="left", fill="x", expand=True, padx=6)
         ttk.Button(own, text="Đặt", width=6, command=lambda: self.set_own(True)).pack(side="left")
         ttk.Button(own, text="Dùng lại caption chung", command=lambda: self.set_own(False)).pack(side="left", padx=(4, 0))
+        self.at_row = at = ttk.Frame(det)
+        at.pack(fill="x", pady=(4, 0))
+        ttk.Label(at, text="Nhạc bắt đầu từ giây:").pack(side="left")
+        self.at = tk.StringVar()
+        e = ttk.Entry(at, textvariable=self.at, width=9)
+        e.pack(side="left", padx=6)
+        e.bind("<Return>", lambda _: self.set_at(True))
+        ttk.Button(at, text="Đặt", width=6, command=lambda: self.set_at(True)).pack(side="left")
+        ttk.Button(at, text="Để tool tự chọn", command=lambda: self.set_at(False)).pack(side="left", padx=4)
+        self.b_play = ttk.Button(at, text="▶ Nghe đoạn này", command=self.play_sample)
+        self.b_play.pack(side="left")
+        self.at_note = ttk.Label(at, foreground="#666")
+        self.at_note.pack(side="left", padx=8)
         ysb = ttk.Scrollbar(right, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=ysb.set)
         self.tree.pack(side="left", fill="both", expand=True)
@@ -310,10 +339,11 @@ class App(tk.Tk):
             self.jobs = []
             return
         todo = [p for p in batch_videos.intro_clips(d) if p not in self.bad and not build_video.analyzed(p)]
-        if todo:    # clip moi: nghe + tim doan hay o luong rieng, xong se tu hien danh sach
+        songs = [p for p in batch_videos.music_files(d) if not music_pick.analyzed(p)]
+        if todo or songs:    # clip moi: nghe + tim doan hay o luong rieng, xong se tu hien danh sach
             self.jobs = []
             self.set_running(True, analyzing=True)
-            self.worker = threading.Thread(target=self.analyze, args=(d, todo), daemon=True)
+            self.worker = threading.Thread(target=self.analyze, args=(d, todo, songs), daemon=True)
             self.worker.start()
             return
         self.jobs, missing, warn = batch_videos.plan(d, self.mode.get(), self.segs.get(), self.bad, self.hook.get())
@@ -342,8 +372,15 @@ class App(tk.Tk):
 
         self.show_selected()
 
-    def analyze(self, project, todo):
+    def analyze(self, project, todo, songs=()):
         bad = set()
+        for k, p in enumerate(songs):
+            self.q.put(("status", f"Đang tìm đoạn nhạc nổi bật {k + 1}/{len(songs)}: {os.path.basename(p)}"))
+            try:
+                ok = music_pick.analyze(p)["ok"]
+                self.q.put(("log", f"{'Đã nghe' if ok else 'KHÔNG NGHE ĐƯỢC'} nhạc {os.path.basename(p)}\n"))
+            except Exception:   # noqa: BLE001
+                self.q.put(("log", traceback.format_exc()))
         for k, p in enumerate(todo):
             self.q.put(("status", f"Đang nghe và tìm đoạn hay {k + 1}/{len(todo)}: {os.path.basename(p)}"
                                   "  (clip dài có thể mất vài phút)"))
@@ -374,9 +411,11 @@ class App(tk.Tk):
                 self.said.insert("end", "⚠ Nên xem lại trước khi đăng: " + "; ".join(g["warn"]) + "\n", "warn")
             self.said.insert("end", g["text"] if g["voice"] else "Không có giọng nói: tool sẽ tắt tiếng intro và phát nhạc.")
             self.own.set(j["caption"] if j["own"] else "")
+            self.show_at(j)
         else:
             self.said.insert("end", "Chọn một dòng để xem lời thoại của đoạn intro đó.")
             self.own.set("")
+            self.show_at(None)
         self.said.config(state="disabled")
 
     def set_own(self, on):
@@ -395,6 +434,9 @@ class App(tk.Tk):
         """Lam moi danh sach nhung giu dong dang chon va vi tri cuon."""
         top = self.tree.yview()[0]
         self.refresh()
+        if self.busy():     # dang nghe bai nhac moi, xong se chon lai
+            self.keep = ids, top
+            return
         self.tree.selection_set(*[i for i in ids if self.tree.exists(i)])
         self.tree.yview_moveto(top)
 
@@ -403,7 +445,80 @@ class App(tk.Tk):
         name = os.path.splitext(os.path.basename(j["music"]))[0]
         if not name:
             name = "Không dùng nhạc" if j["own_music"] else "(tiếng gốc)"
-        return ("★ " if j["own_music"] else "") + name + "  ▾"
+        at = f"{mmss(j['shown_at'])} · " if j["music"] and (j["shown_at"] or -1) >= 0 else ""
+        return ("★ " if j["own_music"] else "") + at + name + "  ▾"
+
+    def show_at(self, j):
+        """O 'Nhac bat dau tu giay' cua dong dang chon."""
+        if not j or not j["music"]:
+            self.at.set("")
+            self.at_note.config(text="Video này không dùng nhạc." if j else "")
+            return
+        t = j["at"] if j["own_at"] else j["shown_at"]
+        self.at.set("" if t is None or t < 0 else f"{t:.1f}".replace(".", ","))
+        self.at_note.config(text="Bạn tự đặt" if j["own_at"] else "Video làm bằng bản cũ: nhạc từ đầu bài"
+                            if t is None else "Tool tự chọn đoạn nổi bật")
+
+    def picked_jobs(self):
+        """Cac dong dang chon co cung bai nhac voi dong dau tien."""
+        js = [self.jobs[int(i) - 1] for i in self.tree.selection() if int(i) <= len(self.jobs)]
+        return [j for j in js if j["music"] and j["music"] == js[0]["music"]]
+
+    def ask_time(self, j):
+        t, n = read_time(self.at.get()), music_pick.analyze(j["music"])["dur"]
+        if t is None or t > n - 1:
+            messagebox.showinfo(APP_NAME, f"Gõ số giây, ví dụ 45 hoặc 1:05. Bài này dài {mmss(n)}.")
+            return None
+        return t
+
+    def set_at(self, on):
+        if self.busy():
+            return messagebox.showinfo(APP_NAME, "Tool đang chạy. Chờ xong rồi đổi đoạn nhạc.")
+        ids, js = self.tree.selection(), self.picked_jobs()
+        if not js:
+            return messagebox.showinfo(APP_NAME, "Chọn một dòng có dùng nhạc trước.")
+        t = self.ask_time(js[0]) if on else None
+        if on and t is None:
+            return None
+        batch_videos.set_own_start(self.proj.get(), js, t)
+        self.refresh_keep(ids)
+        redo = sum(self.jobs[j["n"] - 1]["stale"] for j in js if j["n"] <= len(self.jobs))
+        self.say((f"Nhạc bắt đầu từ {mmss(t)} cho {len(js)} video." if on else f"Tool tự chọn đoạn nhạc cho {len(js)} video.")
+                 + (f" {len(ids) - len(js)} dòng dùng bài khác nên không đổi." if len(ids) > len(js) else "")
+                 + (f" {redo} video đã làm cần làm lại." if redo else ""))
+
+    def play_sample(self):
+        """Nghe thu 15 giay nhac tu giay dang ghi trong o; bam lan nua de dung."""
+        import winsound
+        if self.sample:
+            return self.stop_sample()
+        js = self.picked_jobs()
+        if not js:
+            return messagebox.showinfo(APP_NAME, "Chọn một dòng có dùng nhạc trước.")
+        t = self.ask_time(js[0])
+        if t is None:
+            return None
+        f = os.path.join(tempfile.gettempdir(), f"pod_nghe_thu_{os.getpid()}.wav")
+        try:
+            music_pick.write_clip(js[0]["music"], t, 15, f)
+            winsound.PlaySound(f, winsound.SND_FILENAME | winsound.SND_ASYNC)
+        except (OSError, RuntimeError) as e:
+            return messagebox.showwarning(APP_NAME, f"Không phát được nhạc: {e}")
+        self.b_play.config(text="■ Dừng nghe")
+        self.sample = f, self.after(15200, self.stop_sample)
+        return None
+
+    def stop_sample(self):
+        import winsound
+        f, timer = self.sample
+        self.sample = None
+        self.after_cancel(timer)
+        winsound.PlaySound(None, 0)
+        self.b_play.config(text="▶ Nghe đoạn này")
+        try:
+            os.remove(f)
+        except OSError:
+            pass
 
     def on_music(self, e):
         return (self.tree.identify_region(e.x, e.y) == "cell"
@@ -503,7 +618,7 @@ class App(tk.Tk):
         else:
             self.refresh()
         if self.busy():     # vua phat hien clip intro moi, dang phan tich
-            return messagebox.showinfo(APP_NAME, "Có clip intro mới, tool đang tìm đoạn hay. Xong hãy bấm lại.")
+            return messagebox.showinfo(APP_NAME, "Có clip hoặc nhạc mới, tool đang tìm đoạn hay. Xong hãy bấm lại.")
         if not self.jobs:
             return messagebox.showinfo(APP_NAME, "Chưa có video nào để làm. Kiểm tra thư mục dự án.")
         if pick:
@@ -574,7 +689,14 @@ class App(tk.Tk):
                 elif m[0] == "analyzed":
                     self.worker.join(2)
                     self.set_running(False)
-                    self.refresh()
+                    if self.keep:
+                        ids, top = self.keep
+                        self.keep = None
+                        self.refresh()
+                        self.tree.selection_set(*[i for i in ids if self.tree.exists(i)])
+                        self.tree.yview_moveto(top)
+                    else:
+                        self.refresh()
                 elif m[0] == "done":
                     self.set_running(False)
                     self.worker.join(2)
@@ -609,6 +731,8 @@ class App(tk.Tk):
         if self.worker and self.worker.is_alive() and not messagebox.askyesno(
                 APP_NAME, "Tool đang chạy. Thoát sẽ huỷ việc đang làm dở. Vẫn thoát?"):
             return
+        if self.sample:
+            self.stop_sample()
         self.persist()
         self.destroy()
         os._exit(0)

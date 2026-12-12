@@ -15,6 +15,8 @@ Vi du:
 """
 import argparse, hashlib, subprocess, tempfile, os, sys, random, json, re
 
+import music_pick
+
 # thu muc chua font/model: canh file .py, hoac trong goi .exe (PyInstaller)
 HERE = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
 
@@ -40,7 +42,7 @@ CAP_SIZES = (72, 40)  # co chu lon nhat / nho nhat
 FIT_BOTTOM = 1700     # day khung intro khong xuong qua day (vung giao dien app)
 BREATH = 0.3      # nghi sau khi het cau truoc khi chuyen canh
 VOICE_TAIL = 0.6  # giu am thanh goc sau tu cuoi (ngan giong), fade out
-MUSIC_FADE = 2.0  # nhac phan sau fade in
+MUSIC_FADE = 2.0  # tieng goc clip san pham fade in
 NOVOICE_LEN = 12.0  # intro khong co giong nhan vat: lay bao nhieu giay (neu khong ghi moc cat)
 
 # ================= CHUYEN CANH =================
@@ -65,6 +67,68 @@ TRANSITIONS = {
     "fade_grays":    ("fadegrays",   1.0, "", ""),
     "wipe_soft":     ("diagtl",      0.9, "", ""),
 }
+# Chuyen canh chay tren card do hoa (effects/transitions.cl): ten: (do dai, kieu xfade thay the neu may khong chay duoc)
+GPU_FILE = os.path.join(HERE, "effects", "transitions.cl")
+GPU_TRANSITIONS = {
+    "whip_left": (0.7, "smoothleft"), "whip_right": (0.7, "smoothright"),
+    "whip_up": (0.7, "smoothup"), "whip_down": (0.7, "smoothdown"),
+    "zoom_through": (0.8, "zoomin"), "zoom_pull": (0.8, "zoomin"), "spin_zoom": (0.8, "radial"),
+    "shake_cut": (0.7, "hblur"), "flash_zoom": (0.8, "fadewhite"),
+    "light_leak": (1.0, "fadewhite"), "light_sweep": (0.9, "diagbl"), "glitch_blocks": (0.7, "pixelize"),
+    "page_turn": (1.0, "coverleft"), "paper_tear": (1.0, "horzopen"), "burn_edge": (1.0, "wipeup"),
+    "ink_bleed": (1.0, "circleopen"), "glass_shatter": (1.0, "dissolve"), "cube": (0.9, "slideleft"),
+    "doorway": (0.9, "vertopen"), "slices": (0.9, "vuslice"), "slash": (0.9, "diagbr"),
+    "water_ripple": (1.0, "circleopen"), "defocus": (0.9, "hblur"), "push_layer": (0.8, "coverleft"),
+    "iris_glow": (0.9, "circleopen"), "cross_warp": (0.9, "smoothleft"),
+}
+TRANSITIONS.update({k: ("gpu", t, "", "") for k, (t, _) in GPU_TRANSITIONS.items()})
+MIN_T = 0.6     # chuyen canh ngan nhat khi phai rut lai de tranh dinh canh khac
+_GPU = []
+
+
+def filter_path(path):
+    """Duong dan dung trong filter_complex (co the co dau cach, dau nhay, dau hai cham)."""
+    v = re.sub(r"([\\':])", r"\\\1", path.replace("\\", "/"))
+    return re.sub(r"([\\'\[\],;])", r"\\\1", v)
+
+
+def gpu_xfade(name, T, offset):
+    """Doan filter ghep [iv] va [pv] bang chuyen canh tren card do hoa. Chi dua len card dung cac khung
+    trong luc chuyen canh; phan truoc va sau giu nguyen. Moi ben phai dung N khung: xfade_opencl loi
+    neu 1 ben het truoc, nen canh intro duoc dem them vai khung phong khi lam tron bi thieu."""
+    F, N = round(offset * FPS), max(2, round(T * FPS))
+    norm = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1"
+    up = "scale=in_color_matrix=bt709:in_range=tv,format=rgba,hwupload"
+    return (f"[iv]{norm},split[iv1][iv2];[pv]{norm},split[pv1][pv2];"
+            f"[iv1]trim=end_frame={F},setpts=N/{FPS}/TB[x1];"
+            f"[iv2]tpad=stop=4:stop_mode=clone,trim=start_frame={F}:end_frame={F + N},setpts=N/{FPS}/TB,{up}[ga];"
+            f"[pv1]trim=end_frame={N},setpts=N/{FPS}/TB,{up}[gb];"
+            f"[pv2]trim=start_frame={N},setpts=N/{FPS}/TB[x3];"
+            f"[ga][gb]xfade_opencl=transition=custom:source={filter_path(GPU_FILE)}:"
+            f"kernel={name}:duration={(N + 0.5) / FPS:.4f}:offset=0,hwdownload,format=rgba,"
+            f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1,setpts=N/{FPS}/TB[x2];"
+            f"[x1][x2][x3]concat=n=3:v=1:a=0[v]")
+
+
+def gpu_device():
+    """Card do hoa chay duoc chuyen canh moi ("0.0", "1.0"...), "" neu may khong co. Thu that 1 lan roi nho."""
+    if not _GPU:
+        found = ""
+        if os.path.exists(GPU_FILE) and not os.environ.get("POD_VIDEO_NO_GPU"):
+            for dev in ("0.0", "1.0", "2.0", "0.1"):
+                src = f"color=gray:s=64x64:r={FPS}:d=1"
+                try:
+                    r = subprocess.run(["ffmpeg", "-v", "error", "-init_hw_device", f"opencl=ocl:{dev}",
+                                        "-filter_hw_device", "ocl", "-f", "lavfi", "-i", src, "-f", "lavfi", "-i", src,
+                                        "-filter_complex", "[0:v]null[iv];[1:v]null[pv];" + gpu_xfade("cube", 0.5, 0.3),
+                                        "-map", "[v]", "-f", "null", "-"], capture_output=True, timeout=90)
+                except subprocess.TimeoutExpired:
+                    continue
+                if r.returncode == 0:
+                    found = dev
+                    break
+        _GPU.append(found)
+    return _GPU[0]
 
 # ================= LOOK: moi video ngau nhien 1 to hop, deu o muc nhe =================
 INTRO_GRADES = {
@@ -109,11 +173,12 @@ OVERLAYS = {
     "none":       "",
     "grain":      "noise=alls=14:allf=t",
     "glow":       "format=gbrp,split[o1][o2];[o2]gblur=sigma=24[o3];[o1][o3]blend=all_mode=screen:all_opacity=0.16",
-    "light_leak": ("gradients=s={w}x{h}:r=30:d={d}:speed=0.012:nb_colors=4:"
-                   "c0=0xFF9A4055:c1=0x00000000:c2=0xFF507045:c3=0x00000000,format=rgba[lk];"
-                   "[o0][lk]overlay=shortest=1"),
+    # quang nang am o goc tren, loang dan ra trong suot, troi nhe (khong co ranh mau cung cat ngang mat)
+    "light_leak": ("gradients=s={w}x{h}:r=30:d={d}:type=radial:nb_colors=2:speed=0.00001:"
+                   "c0=0xFFA04C70:c1=0xFFA04C00:x0=0:y0=0:x1={w}:y1={cy},format=rgba[lk];"
+                   "[o0][lk]overlay=x='-{w}*0.06*(1+sin(t*0.9))':y='-{h}*0.04*(1+cos(t*0.7))':shortest=1"),
     "red_edges":  ("gradients=s={w}x{h}:r=30:d={d}:type=radial:nb_colors=2:speed=0:"
-                   "c0=0x00000000:c1=0xB0182A80:x0={cx}:y0={cy}:x1=0:y1=0,format=rgba[lk];"
+                   "c0=0x00000000:c1=0xB0182A50:x0={cx}:y0={cy}:x1=0:y1=0,format=rgba[lk];"
                    "[o0][lk]overlay=shortest=1"),
 }
 INTRO_OVERLAYS = ["none", "grain", "glow", "light_leak", "red_edges"]
@@ -742,6 +807,161 @@ def thumbs(path, fps=4):
     return th
 
 
+def scene_cuts(path):
+    """Cac moc (giay) hinh nhay han sang canh khac, do tung khung hinh. Cache."""
+    cache = cache_path(path, "cuts")
+    if os.path.exists(cache):
+        return json.load(open(cache))
+    import numpy as np
+    size, d, last = 48 * 48 * 3, [], None
+    rd = subprocess.Popen(["ffmpeg", "-v", "error", "-i", path, "-an", "-vf",
+                           f"fps={FPS},scale=48:48:flags=area,format=bgr24", "-f", "rawvideo", "-"],
+                          stdout=subprocess.PIPE)
+    while True:
+        buf = rd.stdout.read(size)
+        if len(buf) < size:
+            break
+        f = np.frombuffer(buf, np.uint8).astype(np.int16)
+        d.append(0.0 if last is None else float(np.abs(f - last).mean()))
+        last = f
+    rd.stdout.close()
+    rd.wait()
+    cuts = []
+    for i, v in enumerate(d):       # khac han khung truoc va vuot troi so voi cac khung xung quanh
+        near = d[max(0, i - 6):i] + d[i + 1:i + 7]
+        if v > 14 and v > 3.0 * (sum(near) / max(1, len(near)) + 1.0):
+            cuts.append(round(i / FPS, 3))
+    json.dump(cuts, open(cache, "w"))
+    return cuts
+
+
+LOOK_MODEL = os.path.join(HERE, "models", "aesthetic_vitb32.pt")
+_LOOK = {}
+
+
+def look_net(x):
+    """Diem tham my cua anh (CLIP ViT-B/32 + LAION aesthetic, MIT), ~3 (xau) -> ~7 (dep)."""
+    import torch
+    import torch.nn.functional as F
+    if not _LOOK:
+        _LOOK.update({k: v.float() for k, v in torch.load(LOOK_MODEL, map_location="cpu", weights_only=True).items()})
+    d = _LOOK
+
+    def ln(t, n):
+        return F.layer_norm(t, (t.shape[-1],), d[n + ".weight"], d[n + ".bias"])
+
+    def fc(t, n):
+        return F.linear(t, d[n + ".weight"], d[n + ".bias"])
+    with torch.no_grad():
+        x = F.conv2d(x, d["conv1.weight"], stride=32).flatten(2).transpose(1, 2)
+        x = ln(torch.cat([d["class_embedding"].expand(len(x), 1, -1), x], 1) + d["positional_embedding"], "ln_pre")
+        for i in range(12):
+            p = f"transformer.resblocks.{i}."
+            h = ln(x, p + "ln_1")
+            b, n, c = h.shape
+            q, k, v = (t.view(b, n, 12, 64).transpose(1, 2) for t in
+                       F.linear(h, d[p + "attn.in_proj_weight"], d[p + "attn.in_proj_bias"]).chunk(3, -1))
+            x = x + fc(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(b, n, c), p + "attn.out_proj")
+            h = fc(ln(x, p + "ln_2"), p + "mlp.c_fc")
+            x = x + fc(h * torch.sigmoid(1.702 * h), p + "mlp.c_proj")
+        e = F.normalize(ln(x[:, 0], "ln_post") @ d["proj"], dim=-1)
+        return (e @ d["aes.w"].T + d["aes.b"])[:, 0].tolist()
+
+
+def look_track(path):
+    """Diem hinh moi giay: {"step": giay/anh, "v": [diem]}; gom tham my, tru diem khung qua toi / mo. Cache.
+    None neu thieu model (tool van chay, chi khong xet hinh dep xau)."""
+    cache = cache_path(path, "look")
+    if os.path.exists(cache):
+        return json.load(open(cache))
+    if not os.path.exists(LOOK_MODEL):
+        return None
+    import cv2
+    import numpy as np
+    import torch
+    step = max(1.0, probe_duration(path) / 1200)        # clip rat dai: lay thua hon cho nhanh
+    s = 320
+    # hinh doc: lay phan tren (noi co mat), hinh ngang: lay giua
+    rd = subprocess.Popen(["ffmpeg", "-v", "error", "-i", path, "-an", "-vf",
+                           f"fps={1 / step:.5f},scale={s}:{s}:force_original_aspect_ratio=increase,"
+                           f"crop={s}:{s}:(iw-ow)/2:(ih-oh)*0.35,format=rgb24", "-f", "rawvideo", "-"],
+                          stdout=subprocess.PIPE)
+    mean = torch.tensor([.48145466, .4578275, .40821073]).view(1, 3, 1, 1)
+    std = torch.tensor([.26862954, .26130258, .27577711]).view(1, 3, 1, 1)
+    vals, sharp, light, batch = [], [], [], []
+
+    def flush():
+        if batch:
+            x = torch.from_numpy(np.stack(batch)).permute(0, 3, 1, 2).float() / 255
+            vals.extend(look_net((x - mean) / std))
+            batch.clear()
+    while True:
+        buf = rd.stdout.read(s * s * 3)
+        if len(buf) < s * s * 3:
+            break
+        f = np.frombuffer(buf, np.uint8).reshape(s, s, 3)
+        g = cv2.cvtColor(f, cv2.COLOR_RGB2GRAY)
+        sharp.append(float(cv2.Laplacian(g, cv2.CV_64F).var()))
+        light.append(float(g.mean()))
+        batch.append(cv2.resize(f, (224, 224), interpolation=cv2.INTER_AREA))
+        if len(batch) == 16:
+            flush()
+    rd.stdout.close()
+    rd.wait()
+    flush()
+    mid = sorted(sharp)[len(sharp) // 2] if sharp else 0
+    out = {"step": step, "v": [round(v - (0.8 if l < 28 else 0) - (0.5 if q < 0.25 * mid else 0), 3)
+                               for v, q, l in zip(vals, sharp, light)]}
+    json.dump(out, open(cache, "w"))
+    return out
+
+
+def frozen_at(path, start, end, least=1.0):
+    """Moc dau tien trong [start, end] ma hinh dung yen hoan toan >= `least` giay
+    (clip goc bi treo hinh, chi con tieng). None neu khong co."""
+    th = thumbs(path)
+    run = 0
+    for k in range(max(0, int(start * 4 + 0.999)), min(int(end * 4), len(th) - 1)):
+        run = run + 1 if sum(abs(x - y) for x, y in zip(th[k], th[k + 1])) <= 8 else 0
+        if run >= least * 4:
+            return (k + 1 - run) / 4
+    return None
+
+
+def look_bonus(path, start, end):
+    """Doan nay dep hon (+) hay xau hon (-) mat bang chung cua clip, toi da 1.5 diem.
+    2 giay dau duoc tinh nang hon vi quyet dinh nguoi xem co luot qua khong."""
+    t = look_track(path)
+    if not t or not t["v"]:
+        return 0.0
+    v, step = t["v"], t["step"]
+
+    def avg(a_, b):
+        part = v[int(a_ / step):max(int(a_ / step) + 1, int(b / step + 0.999))]
+        return sum(part) / len(part) if part else sum(v) / len(v)
+    d = 0.65 * avg(start, end) + 0.35 * avg(start, start + 2) - sum(v) / len(v)
+    return max(-1.5, min(1.5, 1.5 * d))
+
+
+def edge_cuts(path, start, s_end, t_end, voice=True):
+    """Chinh 2 dau doan de khong loe canh khac: tra ve (moc bat dau moi, moc hinh phai dung truoc).
+    start: bat dau doan; s_end: noi xong; t_end: khung cuoi can dung (het chuyen canh)."""
+    cuts = scene_cuts(path)
+    first = [c for c in cuts if start + 0.01 < c <= start + 0.45]
+    new = first[-1] if first else start
+    if new > start:
+        # khong cat mat tu dau tien
+        w = next((x["s"] for x in (words_of(path) if voice else []) if x["e"] > start + 0.05), None)
+        if w is not None and new > w + 0.12:
+            new = start
+    last = [c for c in cuts if max(new + 2, s_end - 0.25) < c < t_end]
+    stop = [last[0] - 1.5 / FPS] if last else []
+    still = frozen_at(path, max(new + 2, s_end - 0.25), t_end + 1)
+    if still and still < t_end:
+        stop.append(still)
+    return new, (min(stop) if stop else None)
+
+
 def visual_jump(th, t0, t1, fps=4):
     """Muc doi hinh (0-255) giua 2 thoi diem."""
     i, j = min(int(t0 * fps), len(th) - 1), min(int(t1 * fps), len(th) - 1)
@@ -1117,7 +1337,7 @@ SHORT_CLIP = 23.0   # clip ngan hon muc nay: dung ca clip lam 1 intro
 
 def analyzed(path):
     """Da nghe + nhan mat clip nay chua (phan cham)."""
-    return os.path.exists(cache_path(path, "ready"))
+    return all(os.path.exists(cache_path(path, k)) for k in ("ready", "cuts"))
 
 
 def analyze(path):
@@ -1127,15 +1347,21 @@ def analyze(path):
         rms_track(path)
     faces_of(path)
     thumbs(path)
+    scene_cuts(path)
+    if n > SHORT_CLIP:      # clip ngan dung ca clip, khong can cham diem hinh
+        look_track(path)
     json.dump({"len": n}, open(cache_path(path, "ready"), "w"))
 
 
-def segments(path, ref=None):
+def segments(path, ref=None, earlier=False):
     """Tu cat 1 clip thanh cac doan intro khong trung nhau, xep theo thu tu thoi gian.
     Moi doan: start, end (het loi noi), next (cau sau bat dau), text, voice, whole, score,
     old (ban cu cua tool cung cat y het: ca clip ngan). `ref`: khuon mat nhan vat chinh (main_person)."""
-    key = "seg6" + hashlib.md5(json.dumps(ref).encode()).hexdigest()[:8]
-    cache = cache_path(path, key)
+    tag = hashlib.md5(json.dumps(ref).encode()).hexdigest()[:8]
+    if earlier:     # cach cat cua ban truoc (chua xet hinh dep), None neu chua tung cat
+        old = cache_path(path, "seg6" + tag)
+        return json.load(open(old, encoding="utf-8")) if os.path.exists(old) else None
+    cache = cache_path(path, "seg9" + tag)
     if os.path.exists(cache):
         return json.load(open(cache, encoding="utf-8"))
     n = probe_duration(path)
@@ -1164,6 +1390,12 @@ def segments(path, ref=None):
                           if (c["start"], c["speech_end"]) not in keys and c["score"] >= 0
                           and re.sub(r"\W", "", c["text"].split()[0].lower()) not in WEAK_STARTS]
         cands = [c for c in cands if has_voice(path, c["start"], c["speech_end"])]
+        cands = [c for c in cands if frozen_at(path, c["start"], c["speech_end"]) is None]
+        cuts = scene_cuts(path)
+        for c in cands:     # uu tien doan hinh dep, tranh doan ma hinh nhay canh ngay o 2 dau
+            a_, b = c["start"], c["speech_end"]
+            near = sum(1 for x in cuts if a_ + 0.01 < x < a_ + 0.8 or b - 0.25 < x < b + MIN_T)
+            c["score"] = round(c["score"] + look_bonus(path, a_, b) - 0.6 * near, 2)
         # chon to hop doan khong chong nhau co tong diem cao nhat
         cands.sort(key=lambda c: c["speech_end"])
         best = [(0.0, [])]
@@ -1180,7 +1412,9 @@ def segments(path, ref=None):
     if not picked:
         w = whole()
         if w["voice"] and w["end"] > 18.0:      # khong tim duoc doan tron y: lay cac cau dau <= 18s
-            ends = [s_ for s_ in sentences_of(words) if s_[-1]["e"] <= 18.0 and not s_[-1]["w"].endswith("?")]
+            stop = frozen_at(path, 0, 18.0)     # dung truoc cho hinh bi treo, neu truoc do du dai
+            stop = stop if stop and stop >= 5 else 18.0
+            ends = [s_ for s_ in sentences_of(words) if s_[-1]["e"] <= stop and not s_[-1]["w"].endswith("?")]
             if ends:
                 end = ends[-1][-1]["e"]
                 w.update(end=end, old=False, next=next((x["s"] for x in words if x["s"] > end), 0),
@@ -1194,10 +1428,53 @@ def segments(path, ref=None):
 
 
 # ===================== DUNG VIDEO =====================
+def song_for(a, voice, intro_len, T, music_in, prod_len):
+    """Cat san doan nhac cho video ra file wav tam. Tra ve {"file", "fade", "note"}; None neu khong nghe duoc bai.
+
+    Co giong: nhac im cho het cau, to dan trong luc chuyen canh, moc chinh roi dung luc san pham hien ra.
+    Khong giong: nhac chay tu dau video, doan dan vao nam duoi intro, moc chinh van roi dung luc do."""
+    if not music_pick.analyze(a.music)["ok"]:
+        return None
+    drop = max(T * 0.6, music_in + 0.35)            # (tinh tu dau chuyen canh) san pham da hien ro
+    total = intro_len + prod_len
+    if voice:
+        lead, length = drop, prod_len
+    else:
+        lead, length = intro_len + drop, total
+    fade = drop - music_in if voice else 0.4
+    if a.music_start >= 0:
+        mark, note = a.music_start, "ban chon"
+        if not voice:       # nhac nghe duoc ngay tu dau video -> dung giay nguoi dung ghi
+            lead, fade = 0.0, 0.05
+    else:
+        mark, note = a.music_spot, "doan noi bat"
+        if mark < 0:
+            mark = music_pick.spots(a.music, length - lead, lead - (music_in if voice else 0))[0]["t"]
+        if not voice and mark - lead < music_pick.analyze(a.music)["a"] - 0.05:
+            lead = 0.0      # bai khong du doan dan vao -> vao thang doan hay
+            fade = 0.05
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+        out = f.name
+    wait = max(0.0, lead - mark)        # moc o sat dau bai -> chen im lang phia truoc
+    try:
+        loops = music_pick.write_clip(a.music, mark - lead, length, out, wait)
+    except BaseException:
+        os.unlink(out)
+        raise
+    return {"file": out, "fade": fade,
+            "note": f"nhac: {note} tu {int(mark) // 60}:{mark % 60:04.1f} cua bai"
+                    + (f", lap lai {loops} lan (bai ngan hon video)" if loops else "")}
+
+
 def build(a):
     name = (random.Random(a.seed if a.seed is not None else a.out).choice(list(TRANSITIONS))
             if a.transition == "random" else a.transition)
     xf, T, out_fx, in_fx = TRANSITIONS[name]
+    gpu = ""
+    if xf == "gpu":
+        gpu, xf = gpu_device(), GPU_TRANSITIONS[name][1]
+        if not gpu:
+            print(f"card do hoa khong chay duoc '{name}' -> dung kieu thay the '{xf}'")
 
     clip_len = probe_duration(a.intro)
     clean_end = min(a.clean_end or clip_len, clip_len)
@@ -1233,6 +1510,18 @@ def build(a):
         s_end = min(s_end, clean_end) - BREATH
         print("intro: khong co giong nhan vat -> tat tieng intro, nhac chay tu dau video")
 
+    # Khong de loe canh khac o 2 dau doan intro (hinh goc nhay canh ngay sau khi mo dau / luc dang chuyen canh)
+    new_start, cut = edge_cuts(a.intro, a.intro_start, s_end, s_end + BREATH + T,
+                               voice and not a.no_whisper)
+    if new_start > a.intro_start:
+        print(f"tranh dinh canh dau: bat dau tu {new_start:.2f}s thay vi {a.intro_start:.2f}s")
+        a.intro_start = new_start
+    if cut and cut < clean_end:
+        print(f"tranh dinh canh cuoi: hinh goc doi canh / dung hinh luc {cut:.2f}s")
+        clean_end = cut
+    if clean_end - s_end < T:       # it hinh sach -> chuyen canh gon lai, bot de len loi noi
+        T = round(max(min(MIN_T, T), clean_end - s_end), 3)
+
     # Khong bao gio dung hinh: neu hinh sach het truoc khi noi xong, chuyen canh som
     # va de giong noi tiep de len canh san pham (J-cut), nhac chi vao sau khi het cau.
     v_end = min(s_end + BREATH, clean_end - T)
@@ -1245,6 +1534,7 @@ def build(a):
 
     prod_len = a.product_len or (probe_duration(a.product) - a.product_start)
     total = intro_len + prod_len
+    music = song_for(a, voice, intro_len, T, music_in, prod_len) if a.music else None
     zoom_len = intro_len + T
 
     # clip san pham quay khong co tieng -> dung tieng im de khong loi
@@ -1376,12 +1666,13 @@ def build(a):
         f"{in_fx}setsar=1[p0];"
         + fx_chain
         + f"[p1]format=yuv420p,setsar=1[pv];"
-        f"[iv][pv]xfade=transition={xf}:duration={T}:offset={intro_len:.3f}[v];"
+        + "[XFADE];"
     )
     seek = ["-ss", f"{a.intro_start:.3f}"] if a.intro_start > 0 else []
     inputs = (["-i", cleaned] if cleaned else [*seek, "-i", a.intro]) + ["-i", a.product]
     if a.music:
-        inputs += ["-stream_loop", "-1", "-i", a.music]     # bai ngan hon video thi lap lai
+        # doan nhac da cat san dung nhip; khong nghe duoc bai thi dung tu dau bai, lap lai neu ngan
+        inputs += ["-i", music["file"]] if music else ["-stream_loop", "-1", "-i", a.music]
     ai = 0
     if cleaned:   # file tam chi co hinh -> lay tieng tu clip goc
         ai = inputs.count("-i")
@@ -1396,15 +1687,18 @@ def build(a):
         # ---------- AUDIO: co giong ----------
         # giong: giu tron den het cau, ngan them VOICE_TAIL roi fade out;
         # nhac (cua ban, hoac tieng goc canh san pham) vao sau khi het cau
-        if a.music:
-            src = f"[2:a]atrim=start={a.music_start}:duration={prod_len},"
+        fade = MUSIC_FADE
+        if music:       # nhac dan vao trong luc chuyen canh, cao trao dung luc san pham hien ra
+            src, fade = f"[2:a]atrim=0:{prod_len:.3f},", music["fade"]
+        elif a.music:
+            src = f"[2:a]atrim=start={max(0, a.music_start)}:duration={prod_len},"
         else:
             src = f"{prod_a}atrim=start={a.product_start}:duration={prod_len},"
         fc += (
             f"[{ai}:a]atrim=0:{a_end - a.intro_start:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=0.06,"
             f"afade=t=out:st={s_end - a.intro_start:.3f}:d={max(0.05, a_end - s_end):.3f}[ia];"
             f"{src}asetpts=PTS-STARTPTS,volume={a.music_volume},"
-            f"afade=t=in:curve=qsin:st={music_in:.3f}:d={MUSIC_FADE},"
+            f"afade=t=in:curve=qsin:st={music_in:.3f}:d={fade:.3f},"
             f"afade=t=out:st={max(0, prod_len - 1.2):.3f}:d=1.2,"
             f"adelay={int(intro_len * 1000)}:all=1[pa];"
             f"[ia][pa]amix=inputs=2:duration=longest:normalize=0[a]"
@@ -1412,8 +1706,8 @@ def build(a):
     elif a.music:
         # ---------- AUDIO: khong giong + co nhac -> tat tieng intro, nhac chay tu dau ----------
         fc += (
-            f"[2:a]atrim=start={a.music_start}:duration={total:.3f},asetpts=PTS-STARTPTS,"
-            f"volume={a.music_volume},afade=t=in:d=0.4,"
+            f"[2:a]atrim=start={0 if music else max(0, a.music_start)}:duration={total:.3f},asetpts=PTS-STARTPTS,"
+            f"volume={a.music_volume},afade=t=in:d={music['fade'] if music else 0.4},"
             f"afade=t=out:st={max(0, total - 1.2):.3f}:d=1.2[a]"
         )
     else:
@@ -1425,14 +1719,22 @@ def build(a):
             f"afade=t=out:st={max(0, prod_len - 1.2):.3f}:d=1.2,"
             f"adelay={int(intro_len * 1000)}:all=1,apad[a]"
         )
-    cmd = ["ffmpeg", "-v", "error", "-y", *inputs,
-           "-filter_complex", fc + ";[a]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[ao]",
+    cpu_x = f"[iv][pv]xfade=transition={xf}:duration={T}:offset={intro_len:.3f}[v]"
+
+    def cmd(dev):
+        g = fc.replace("[XFADE]", gpu_xfade(name, T, intro_len) if dev else cpu_x)
+        hw = ["-init_hw_device", f"opencl=ocl:{dev}", "-filter_hw_device", "ocl"] if dev else []
+        return ["ffmpeg", "-v", "error", "-y", *hw, *inputs,
+           "-filter_complex", g + ";[a]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[ao]",
            "-map", "[v]", "-map", "[ao]", "-t", f"{total:.3f}",
            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-maxrate", "16M", "-bufsize", "32M", "-pix_fmt", "yuv420p",
            "-profile:v", "high", "-r", str(FPS), "-ar", "48000",
            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", a.out]
-    r = subprocess.run(cmd, stderr=subprocess.PIPE, text=True, errors="replace")
-    for tmp in (cap_png, fx_png, cleaned):
+    r = subprocess.run(cmd(gpu), stderr=subprocess.PIPE, text=True, errors="replace")
+    if r.returncode != 0 and gpu:       # card do hoa truc trac giua chung -> lam lai bang kieu thay the
+        print(f"card do hoa loi -> lam lai bang kieu thay the '{xf}'")
+        r = subprocess.run(cmd(""), stderr=subprocess.PIPE, text=True, errors="replace")
+    for tmp in (cap_png, fx_png, cleaned, music and music["file"]):
         if tmp and os.path.exists(tmp):
             os.unlink(tmp)
     if r.returncode != 0:
@@ -1444,6 +1746,8 @@ def build(a):
     print(f"khung: intro {frame_crop} (nhan vat x={fx:.2f}), {f'caption co {cap_size}' if cap_png else 'khong gan caption'}, "
           f"san pham {'lap day 9:16' if pw / ph <= 0.75 else 'nen mo'}")
     print("look: " + ", ".join(f"{k}={v}" for k, v in look.items()))
+    if music:
+        print(music["note"])
     music_at = (intro_len + music_in) if voice else (0.0 if a.music else intro_len)
     print(f"{a.out}: giong intro={'co' if voice else 'khong (tat tieng)'}, chuyen canh={name}, "
           f"chuyen canh luc={intro_len:.2f}s, nhac vao luc={music_at:.2f}s, tong={total:.2f}s")
@@ -1475,7 +1779,10 @@ def make_parser():
     p.add_argument("--product-start", type=float, default=0)
     p.add_argument("--product-len", type=float, default=0, help="0 = het clip")
     p.add_argument("--music", default="", help="file nhac cho phan san pham (bo trong = tieng goc)")
-    p.add_argument("--music-start", type=float, default=0)
+    p.add_argument("--music-start", type=float, default=-1,
+                   help="nhac bat dau tu giay thu may cua bai (bo trong = tu tim doan noi bat)")
+    p.add_argument("--music-spot", type=float, default=-1,
+                   help="moc cao trao da chon san (batch_videos dung)")
     p.add_argument("--music-volume", type=float, default=1.0)
     p.add_argument("--caption", default="")
     p.add_argument("--transition", default="random", help="ten kieu, 'random' hoac 'list'")

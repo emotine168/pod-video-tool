@@ -7,6 +7,7 @@ Cau truc thu muc du an:
   captions.txt    (chi dung khi bat --hook) moi dong 1 caption, xuong dong viet \n (xoay vong)
   4_video_xuat/   video xuat ra (tu tao)
   captions_rieng.json   caption rieng cho tung doan intro (app tu tao), {ma doan: caption}
+  nhac_giay.json        giay bat dau nhac tu dat cho tung video (app tu tao), {ma video: {music, start}}
   nhac_rieng.json       nhac chon rieng cho tung video (app tu tao), {ma video: ten bai, "" = khong nhac}
 
 Cach ghep:
@@ -23,6 +24,7 @@ Vi du:
 import argparse, glob, hashlib, json, os, random, re, subprocess, sys, traceback
 
 import build_video as bv
+import music_pick
 
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".mkv", ".webm")
 AUDIO_EXT = (".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac")
@@ -75,7 +77,8 @@ def save_record(project, job):
     rec = load_records(project)
     rec[os.path.basename(job["out"])] = {k: job[k] for k in ("look", "caption")} | {
         "intro": os.path.basename(job["intro"]), "product": os.path.basename(job["product"]),
-        "music": os.path.basename(job["music"]), "own_music": job["own_music"]}
+        "music": os.path.basename(job["music"]), "own_music": job["own_music"],
+        "music_at": job["at"], "own_at": job["own_at"]}
     tmp = record_path(project) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(rec, f, ensure_ascii=False, indent=1)
@@ -197,16 +200,68 @@ def own_music(project):
 
 def set_own_music(project, keys, name):
     """name: ten file trong 3_nhac, "" = khong dung nhac, None = quay ve tu dong."""
-    d = own_music(project)
+    d, at = own_music(project), own_start(project)
     for k in keys:
         if name is None:
             d.pop(k, None)
         else:
             d[k] = name
-    f = os.path.join(project, "nhac_rieng.json")
+        if k in at and (name is None or at[k]["music"] != name):
+            del at[k]           # doi bai -> so giay cua bai cu khong con dung
+            write_json(os.path.join(project, "nhac_giay.json"), at)
+    write_json(os.path.join(project, "nhac_rieng.json"), d)
+
+
+def write_json(f, d):
     with open(f + ".tmp", "w", encoding="utf-8") as h:
         json.dump(d, h, ensure_ascii=False, indent=1)
     os.replace(f + ".tmp", f)
+
+
+def own_start(project):
+    """Giay bat dau nhac tu dat: {ma video: {"music", "start", "pin"}}."""
+    try:
+        d = json.load(open(os.path.join(project, "nhac_giay.json"), encoding="utf-8"))
+        return {k: v for k, v in d.items() if isinstance(v, dict) and "music" in v and "start" in v}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def set_own_start(project, jobs, start):
+    """start: giay (giu luon bai dang dung cho video do), None = de tool tu tim doan noi bat."""
+    at, songs = own_start(project), own_music(project)
+    for j in jobs:
+        k = j["key"]
+        if start is None:
+            if at.pop(k, {}).get("pin"):
+                songs.pop(k, None)
+        else:
+            pin = at[k].get("pin", False) if k in at else k not in songs
+            at[k] = {"music": os.path.basename(j["music"]), "start": start, "pin": pin}
+            songs[k] = at[k]["music"]       # them bai moi cung khong lam video nay doi nhac
+    write_json(os.path.join(project, "nhac_giay.json"), at)
+    write_json(os.path.join(project, "nhac_rieng.json"), songs)
+
+
+_LEN = {}
+
+
+def clip_len(path):
+    k = (path, os.path.getmtime(path))
+    if k not in _LEN:
+        try:
+            _LEN[k] = bv.probe_duration(path)
+        except (ValueError, OSError):
+            _LEN[k] = 15.0
+    return _LEN[k]
+
+
+def music_spot(song, seg, product, turn):
+    """Moc noi bat cho 1 video. turn: video thu may dung bai nay -> chia deu cac doan hay."""
+    prod = clip_len(product)
+    ahead = 0.5 if seg["voice"] else seg["end"] - seg["start"] + 0.8      # khong giong: nhac chay tu dau intro
+    got = music_pick.spots(song, prod, ahead)
+    return got[turn % len(got)]["t"] if got else -1
 
 
 def product_clips(project):
@@ -236,9 +291,14 @@ def person_of(project, intros):
     return ref
 
 
-def pieces(intro, max_segs, ref=None):
+def pieces(intro, max_segs, ref=None, made=()):
     """Cac doan intro cua 1 clip, gan ma on dinh (ten clip + moc bat dau)."""
-    segs = bv.segments(intro, ref)
+    # `made`: ten cac video da xuat. Clip da co video cat theo ban truoc -> giu nguyen cach cat cu,
+    # neu khong danh sach se doi va video da lam bi lac mat
+    segs = (bv.segments(intro, ref, earlier=True) if made else None) or []
+    ids = [f"{short(intro)}_{int(g['start']) // 60:02d}m{int(g['start']) % 60:02d}s__" for g in segs if not g["whole"]]
+    if not any(f.startswith(i) for i in ids for f in made):
+        segs = bv.segments(intro, ref)
     if len(segs) > max_segs:
         segs = sorted(sorted(segs, key=lambda x: -x["score"])[:max_segs], key=lambda x: x["start"])
     out = []
@@ -254,22 +314,27 @@ def plan(project, mode="cross", max_segs=10, skip=(), hook=False):
     intros = [p for p in intro_clips(project) if p not in skip]
     flips = product_clips(project)
     musics = music_files(project)
+    deaf = [m for m in musics if not music_pick.analyze(m)["ok"]]
+    musics = [m for m in musics if m not in deaf]
     by_name, chosen, lost = {os.path.basename(m): m for m in musics}, own_music(project), set()
     caps, own = (read_captions(project), own_captions(project)) if hook else ([""], {})
     out_dir = os.path.join(project, OUT_DIR)
     missing = [n for n, v in (("1_intro", intros), ("2_san_pham", flips), ("captions.txt", caps)) if not v]
     warn = [] if musics else ["3_nhac trống: phần sản phẩm dùng tiếng gốc; intro không có giọng sẽ bị im."]
+    if deaf:
+        warn.append("Không nghe được bài: " + ", ".join(map(os.path.basename, deaf)) + " (không dùng).")
     if missing:
         return [], missing, warn
     for p in intros:
         if not bv.analyzed(p):
             bv.analyze(p)
     ref = person_of(project, intros)
-    parts = [g for p in intros for g in pieces(p, max_segs, ref)]
+    made = [f for f in os.listdir(out_dir) if f.endswith(".mp4")] if os.path.isdir(out_dir) else []
+    parts = [g for p in intros for g in pieces(p, max_segs, ref, made)]
     rounds = len(flips) if mode == "cross" else 1
     # xen ke: moi vong di het cac doan intro, moi doan gap 1 clip san pham khac
     pairs = [(i, (i + k) % len(flips)) for k in range(rounds) for i in range(len(parts))]
-    records = load_records(project)
+    records, starts, turns = load_records(project), own_start(project), {}
     legacy = {k: p for k, p in legacy_outputs(out_dir, intros, flips, records).items() if is_ok(p)}
     jobs = []
     for n, (i, k) in enumerate(pairs):
@@ -301,8 +366,22 @@ def plan(project, mode="cross", max_segs=10, skip=(), hook=False):
             stale = rec.get("music") != os.path.basename(song)
         elif done and key not in chosen and rec.get("own_music"):
             stale = rec.get("music") != os.path.basename(song)
+        at, own_at = -1, False
+        if song:
+            turn = turns[song] = turns.get(song, -1) + 1
+            s = starts.get(key)
+            if s and s["music"] == os.path.basename(song):
+                at, own_at = float(s["start"]), True
+            else:
+                at = music_spot(song, g, flip, turn)
+        if done and own_at:
+            stale = stale or not rec.get("own_at") or abs(rec.get("music_at", -1) - at) > 0.01
+        elif done and rec.get("own_at"):
+            stale = True
+        # video da lam: hien dung doan nhac dang co trong video (ban cu khong ghi lai -> None)
+        shown = rec.get("music_at") if done and not stale else at
         jobs.append({
-            "key": key, "own_music": mine, "stale": stale,
+            "at": at, "own_at": own_at, "shown_at": shown, "key": key, "own_music": mine, "stale": stale,
             "n": n + 1, "intro": g["intro"], "seg": g, "product": flip,
             "music": song,
             # (i + vong) -> cung 1 intro o cac vong khac nhau nhan caption khac nhau
@@ -339,7 +418,7 @@ def build_args(job, music_volume=1.0, extra=(), plain_flip=False):
     args = [f"--intro={job['intro']}", f"--product={job['product']}", f"--caption={job['caption']}",
             f"--out={job['out'] + PART}", f"--music-volume={music_volume}"]
     if job["music"]:
-        args.append(f"--music={job['music']}")
+        args += [f"--music={job['music']}", f"--music-{'start' if job['own_at'] else 'spot'}={job['at']}"]
     g = job["seg"]
     args += [f"--intro-start={g['start']}", f"--intro-audio={'voice' if g['voice'] else 'mute'}"]
     if g["voice"]:
@@ -417,7 +496,7 @@ def main():
             continue
         skip = j["done"] and not j["stale"] and not a.force
         print(f"[{j['n']:02d}] {j['seg']['id']} + {os.path.basename(j['product'])}"
-              f"{' + ' + os.path.basename(j['music']) if j['music'] else ''}"
+              f"{' + ' + os.path.basename(j['music']) + f" tu {j['at']:.1f}s" if j['music'] else ''}"
               f"  caption: {j['caption'][:50] or '(khong)'}  hieu ung: {'/'.join(flip_key(j['look']))}"
               f"{'  (da co, bo qua)' if skip else ''}")
         if j["seg"]["warn"]:
