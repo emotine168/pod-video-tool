@@ -10,8 +10,12 @@
 - Ghép mỗi clip sản phẩm với tất cả đoạn intro, mỗi video một bộ hiệu ứng riêng.
 - Chọn nhạc cho từng video; nhạc chỉ vào sau khi nhân vật nói xong.
 - Tự tìm đoạn nhạc nổi bật trong cả bài, cắt đúng nhịp, cho cao trào rơi vào lúc sản phẩm hiện ra; nhạc ngắn được nối vòng mềm.
+- Clip intro quay dọc lấp đầy màn hình; clip ngang hoặc vuông đặt trên nền mờ.
+- Giọng nói và nhạc được đưa về cùng độ to, mọi video khoảng -14 LUFS.
+- Phân biệt lời nói với lời bài hát trong clip intro; chỗ không chắc được đánh dấu "Nên nghe lại", đổi được ở ô "Tiếng intro".
 - Tìm và xoá logo cố định, giữ trọn khuôn mặt trong khung.
-- Chừa chỗ phía trên để tự chèn hook, hoặc bật để tool gắn chữ.
+- Nhắc khi hook quá dài, sáo hoặc chung chung.
+- Bật để tool gắn chữ hook, hoặc chọn "Giữ nguyên khung" để chừa chỗ phía trên và tự chèn.
 - Chạy trên máy, không cần mạng.
 
 ## Dùng ngay

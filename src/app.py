@@ -151,7 +151,7 @@ class App(tk.Tk):
             self.tree.column(c, width=w, anchor="center" if c in ("n", "status") else "w")
         det = ttk.Frame(right)
         det.pack(side="bottom", fill="x", pady=(6, 0))
-        self.said = tk.Text(det, height=3, wrap="word", font=("Segoe UI", 10), state="disabled", bg="#f4f4f4",
+        self.said = tk.Text(det, height=4, wrap="word", font=("Segoe UI", 10), state="disabled", bg="#f4f4f4",
                             relief="flat", padx=6, pady=4)
         self.said.tag_configure("warn", foreground="#b26a00", font=("Segoe UI", 10, "bold"))
         self.said.pack(fill="x")
@@ -172,6 +172,11 @@ class App(tk.Tk):
         ttk.Button(at, text="Để tool tự chọn", command=lambda: self.set_at(False)).pack(side="left", padx=4)
         self.b_play = ttk.Button(at, text="▶ Nghe đoạn này", command=self.play_sample)
         self.b_play.pack(side="left")
+        self.talk = ttk.Combobox(at, width=19, state="readonly", values=self.TALK)
+        self.talk.pack(side="right")
+        self.talk.bind("<<ComboboxSelected>>", self.set_talk)
+        ttk.Label(at, text="Tiếng intro:").pack(side="right", padx=(8, 4))
+        ttk.Button(at, text="▶ Mở clip gốc", command=self.open_intro).pack(side="right")
         self.at_note = ttk.Label(at, foreground="#666")
         self.at_note.pack(side="left", padx=8)
         ysb = ttk.Scrollbar(right, orient="vertical", command=self.tree.yview)
@@ -208,7 +213,10 @@ class App(tk.Tk):
         opt = ttk.Frame(self, padding=(10, 2))
         opt.pack(fill="x")
         ttk.Label(opt, text="Khung intro:").pack(side="left")
-        self.fit = tk.StringVar(value=self.settings.get("fit", "full"))
+        # "frame" thay cho "fit" cu: ai dang de mac dinh cu ("full") thi chuyen sang tu dong
+        self.fit = tk.StringVar(value=self.settings.get("frame") or
+                                ("crop" if self.settings.get("fit") == "crop" else "auto"))
+        ttk.Radiobutton(opt, text="Tự động", value="auto", variable=self.fit).pack(side="left")
         ttk.Radiobutton(opt, text="Giữ nguyên khung", value="full", variable=self.fit).pack(side="left")
         ttk.Radiobutton(opt, text="Cắt theo nhân vật", value="crop", variable=self.fit).pack(side="left", padx=(0, 14))
         ttk.Label(opt, text="Âm lượng nhạc:").pack(side="left")
@@ -353,6 +361,9 @@ class App(tk.Tk):
             self.say("Thiếu: " + ", ".join(missing) + "  (bấm 'Tạo các thư mục con' rồi bỏ file vào)")
         else:
             left = sum(not j["done"] or j["stale"] for j in self.jobs)
+            unsure = len({j["seg"]["id"] for j in self.jobs if j["seg"]["doubt"]})
+            if unsure:
+                warn.insert(0, f"🎧 {unsure} đoạn intro nên nghe lại.")
             cuts = len({j["seg"]["id"] for j in self.jobs})
             self.say(f"{cuts} đoạn intro → {len(self.jobs)} video, còn {left} video chưa làm. " + " ".join(warn))
         for j in self.jobs:
@@ -361,12 +372,12 @@ class App(tk.Tk):
             fx = [VN.get(l["transition"], "")] + (["sản phẩm không hiệu ứng"] if self.plain.get() else
                                                   [VN_FX[l["product_overlay"]], VN_MOVE[l["product_motion"]]])
             g = j["seg"]
-            where = "" if g["whole"] else f" · {mmss(g['start'])}–{mmss(g['end'])}"
+            where = "" if g["whole"] and not g["start"] else f" · {mmss(g['start'])}–{mmss(g['end'])}"
             tags = ("stale",) if j["stale"] else ("done",) if done else ("warn",) if g["warn"] else ()
             self.tree.insert("", "end", iid=str(j["n"]), tags=tags, values=(
                 j["n"], os.path.splitext(os.path.basename(j["intro"]))[0][-22:] + where, os.path.basename(j["product"]),
-                self.music_label(j), ("⚠ " if g["warn"] else "") + (g["text"] if g["voice"] else "(không có giọng nói)"),
-                ("★ " if j["own"] else "") + j["caption"].replace("\\n", " / "),
+                self.music_label(j), ("🎧 Nên nghe lại · " if g["doubt"] else "") + ("⚠ " if g["warn"] else "") + (g["text"] if g["voice"] else "(không có giọng nói)"),
+                ("💡 " if j["tips"] else "") + ("★ " if j["own"] else "") + j["caption"].replace("\\n", " / "),
                 " · ".join(x for x in fx if x) if j["known"] else "(bản cũ)",
                 "Cần làm lại" if j["stale"] else "Đã có" if done else "Chưa làm"))
 
@@ -409,12 +420,18 @@ class App(tk.Tk):
             g = j["seg"]
             if g["warn"]:
                 self.said.insert("end", "⚠ Nên xem lại trước khi đăng: " + "; ".join(g["warn"]) + "\n", "warn")
+            if g["doubt"]:
+                self.said.insert("end", "🎧 Nên nghe lại: " + g["doubt"] + ". Bấm “Mở clip gốc”, rồi chọn ở ô Tiếng intro.\n", "warn")
+            if j["tips"]:
+                self.said.insert("end", "💡 Hook có thể yếu: " + "; ".join(j["tips"]) + ".\n", "warn")
             self.said.insert("end", g["text"] if g["voice"] else "Không có giọng nói: tool sẽ tắt tiếng intro và phát nhạc.")
             self.own.set(j["caption"] if j["own"] else "")
+            self.talk.current((1 if g["voice"] else 2) if j["own_voice"] else 0)
             self.show_at(j)
         else:
             self.said.insert("end", "Chọn một dòng để xem lời thoại của đoạn intro đó.")
             self.own.set("")
+            self.talk.set("")
             self.show_at(None)
         self.said.config(state="disabled")
 
@@ -429,6 +446,28 @@ class App(tk.Tk):
         self.refresh_keep(ids)
         self.say("Đã đặt caption riêng (★). Video đã làm cần chọn lại và bấm 'Làm video đã chọn'." if on
                  else "Đã dùng lại caption chung.")
+
+    TALK = ("Tool tự nghe", "Giữ giọng nhân vật", "Tắt tiếng intro")
+
+    def set_talk(self, _e=None):
+        """Tool nghe nham (loi bai hat thanh loi noi, hoac nguoc lai) -> nguoi dung dat lai."""
+        ids, pick = self.tree.selection(), self.talk.current()
+        self.talk.selection_clear()
+        if not ids or self.busy():
+            self.show_selected()
+            return messagebox.showinfo(APP_NAME, "Tool đang chạy. Chờ xong rồi đổi tiếng intro." if ids
+                                       else "Chọn một dòng trong danh sách trước.")
+        batch_videos.set_own_voice(self.proj.get(), {self.jobs[int(i) - 1]["seg"]["id"] for i in ids},
+                                   (None, True, False)[pick])
+        self.refresh_keep(ids)
+        self.say("Đã đổi tiếng intro cho mọi video dùng đoạn này. Video đã làm sẽ hiện 'Cần làm lại' nếu khác trước.")
+
+    def open_intro(self):
+        """Mo clip intro goc de nghe (video da lam co the da tat tieng)."""
+        ids = self.tree.selection()
+        if not ids:
+            return messagebox.showinfo(APP_NAME, "Chọn một dòng trong danh sách trước.")
+        open_path(self.jobs[int(ids[0]) - 1]["intro"])
 
     def refresh_keep(self, ids):
         """Lam moi danh sach nhung giu dong dang chon va vi tri cuon."""
@@ -722,7 +761,7 @@ class App(tk.Tk):
         self.status.config(text=s)
 
     def persist(self):
-        self.settings.update(project=self.proj.get(), fit=self.fit.get(),
+        self.settings.update(project=self.proj.get(), frame=self.fit.get(),
                              volume=round(self.vol.get(), 2), keep_logo=self.keep_logo.get(),
                              mode=self.mode.get(), max_segs=self.segs.get(), plain_flip=self.plain.get(), hook=self.hook.get())
         save_settings(self.settings)

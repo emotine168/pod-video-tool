@@ -37,8 +37,10 @@ BOX_H = 1130          # chieu cao toi da khung intro o che do cat
 SAFE_TOP = 250
 CAP_MAX_H = 270       # khoi caption cao toi da (250..520)
 CAP_GAP = 50          # khoang cach day caption -> khung intro
+CAP_LOW_W = 620       # caption dat thap (tren hinh lap day): chua 230px ben phai cho cot nut tim / binh luan
 CAP_MAX_W = 920       # be rong toi da 1 dong caption (chua le 80px moi ben)
 CAP_SIZES = (72, 40)  # co chu lon nhat / nho nhat
+FILL_CAP_LOW = 1100   # intro lap day, mat nam cao: dat caption tu day (duoi mat, tren giao dien app)
 FIT_BOTTOM = 1700     # day khung intro khong xuong qua day (vung giao dien app)
 BREATH = 0.3      # nghi sau khi het cau truoc khi chuyen canh
 VOICE_TAIL = 0.6  # giu am thanh goc sau tu cuoi (ngan giong), fade out
@@ -147,14 +149,25 @@ PRODUCT_GRADES = {
     "matte":  "curves=all='0/0.03 1/0.98',eq=saturation=1.03",
     "crisp":  "eq=contrast=1.08:saturation=1.02",
 }
-# Chuyen dong may intro ({L} = do dai, {bh} = chieu cao khung)
+# Chuyen dong may intro: (le cat moi ben, huong ngang, huong doc) theo tien do p = 0 -> 1. Dich theo phan le
+# cua diem anh (perspective) nen khong giat tung nac; chi cat vao mep toi da 2.5% de khong mat phu de.
 INTRO_MOTIONS = {
-    "zoom_in":   "scale=w='trunc({W}*(1+0.07*t/{L})/2)*2':h=-2:eval=frame,crop={W}:{bh}:(iw-ow)/2:'(ih-oh)*0.38'",
-    "zoom_out":  "scale=w='trunc({W}*(1.08-0.07*t/{L})/2)*2':h=-2:eval=frame,crop={W}:{bh}",
-    "pan_left":  "scale=trunc({W}*1.05/2)*2:-2,crop={W}:{bh}:x='(iw-ow)*(1-t/{L})':y=(ih-oh)/2",
-    "pan_right": "scale=trunc({W}*1.05/2)*2:-2,crop={W}:{bh}:x='(iw-ow)*t/{L}':y=(ih-oh)/2",
-    "drift_up":  "scale=trunc({W}*1.05/2)*2:-2,crop={W}:{bh}:x=(iw-ow)/2:y='(ih-oh)*(0.5-0.5*t/{L})'",
+    "zoom_in":   ("0.025*{p}", "0", "0"),
+    "zoom_out":  ("0.025*(1-{p})", "0", "0"),
+    "pan_left":  ("0.02", "0.02*(1-2*{p})", "0"),
+    "pan_right": ("0.02", "0.02*(2*{p}-1)", "0"),
+    "drift_up":  ("0.02", "0", "0.02*(1-2*{p})"),
 }
+
+
+def intro_motion(name, length):
+    """Filter chuyen dong intro, giu nguyen kich thuoc khung."""
+    m, x, y = (v.format(p=f"min(1,on/{max(1.0, length * FPS):.1f})") for v in INTRO_MOTIONS[name])
+    l, r, t, b = f"W*({m}+{x})", f"W*(1-({m})+{x})", f"H*({m}+{y})", f"H*(1-({m})+{y})"
+    return (f"perspective=x0='{l}':y0='{t}':x1='{r}':y1='{t}':x2='{l}':y2='{b}':x3='{r}':y3='{b}'"
+            f":interpolation=cubic:sense=source:eval=frame")
+
+
 # ty le chon ngau nhien: day cham vao mat (cam xuc) xuat hien nhieu nhat
 INTRO_MOTION_WEIGHTS = ["zoom_in"] * 4 + ["zoom_out", "pan_left", "pan_right", "drift_up"]
 # Chuyen dong canh san pham ({P} = do dai)
@@ -182,6 +195,12 @@ OVERLAYS = {
                    "[o0][lk]overlay=shortest=1"),
 }
 INTRO_OVERLAYS = ["none", "grain", "glow", "light_leak", "red_edges"]
+# Khong chon cho video moi nua (am da mat / lam canh toi them toi). Van giu ten vi video cu con ghi.
+RETIRED = {"intro_grade": ("vintage", "moody"), "intro_overlay": ("red_edges",)}
+
+
+def usable(kind, options):
+    return [o for o in options if o not in RETIRED.get(kind, ())]
 # Lop phu phan san pham: chi dung trang / trung tinh, khong am mau (xem product_fx)
 PRODUCT_OVERLAYS = ["none", "glow", "grain", "sweep", "sparkle", "corner_light", "frame", "card"]
 CAPTION_ANIMS = {
@@ -406,11 +425,11 @@ def _line_width(line, f, fe):
     return sum((fe if e else f).getlength(t) for e, t in _runs(line))
 
 
-def caption_layout(text):
-    """Tu ngat dong + chon co chu lon nhat: moi dong <= CAP_MAX_W, khoi chu khong lan
+def caption_layout(text, max_w=CAP_MAX_W):
+    """Tu ngat dong + chon co chu lon nhat: moi dong <= max_w, khoi chu khong lan
     vung an toan tren. Giu nguyen cho xuong dong ban tu dat. Tra ve (text, co chu)."""
     from PIL import ImageFont
-    best = None
+    best = rough = None
     for size in range(CAP_SIZES[0], CAP_SIZES[1] - 1, -2):
         f = _cap_font(size)
         fe = ImageFont.truetype(EMOJI_FONT, int(size * 0.9))
@@ -419,18 +438,24 @@ def caption_layout(text):
             cur = ""
             for word in para.split():
                 trial = (cur + " " + word).strip()
-                if cur and _line_width(trial, f, fe) > CAP_MAX_W:
+                if cur and _line_width(trial, f, fe) > max_w:
                     lines.append(cur)
                     cur = word
                 else:
                     cur = trial
             lines.append(cur)
         block = len(lines) * size * 1.2
-        fits = max(_line_width(l, f, fe) for l in lines) <= CAP_MAX_W
+        fits = max(_line_width(l, f, fe) for l in lines) <= max_w
         if fits and block <= CAP_MAX_H:
-            return "\n".join(lines), size
+            # khung hep: thu chu nho them mot chut con hon lam vo cach ngat dong cua nguoi dung / rot 1 tu le loi
+            broken = len(lines) > len(text.split("\n")) if "\n" in text else len(lines) > 1 and " " not in lines[-1]
+            if max_w >= CAP_MAX_W or not broken:
+                return "\n".join(lines), size
+            rough = rough or ("\n".join(lines), size)
+            if size <= 46:
+                break
         best = ("\n".join(lines), size)
-    return best
+    return rough or best
 
 
 def render_caption(text, size, path):
@@ -472,6 +497,16 @@ def render_caption(text, size, path):
     draw_lines(img, CAPTION_COLOR + (255,), 0, 0, True)
     Image.alpha_composite(glow, img).save(path)
     return w, h
+
+
+def shade_caption(path):
+    """Them bong toi mem duoi chu de doc duoc khi caption nam thang tren hinh."""
+    from PIL import Image, ImageFilter
+    im = Image.open(path).convert("RGBA")
+    al = im.getchannel("A").filter(ImageFilter.GaussianBlur(9)).point(lambda v: min(190, int(v * 1.5)))
+    dark = Image.new("RGBA", im.size, (0, 0, 0, 0))
+    dark.putalpha(al)
+    Image.alpha_composite(dark, im).save(path)
 
 
 def fit_window(sw, sh, tw, th, fx=0.5, fy=0.35, zoom=1.0):
@@ -720,13 +755,43 @@ def has_voice(path, start, end):
     if not has_audio(path):
         return False
     ws = [w for w in words_of(path) if start - 0.2 <= w["s"] < end]
-    if len(ws) < 3:
+    if len(ws) < 3 or is_lyrics(path, ws):
         return False
     density = len(ws) / max(1.0, end - start)
     conf = sum(w.get("p", 1.0) for w in ws) / len(ws)
     # loi bai hat: nhieu tu bi keo dai (> 0.65s); giong noi thuong < 10%
     sung = sum(1 for w in ws if w["e"] - w["s"] > 0.65) / len(ws)
-    return density >= 0.8 and conf >= 0.55 and sung < 0.12
+    # nghe rat ro va nen khong co nhip nhac: nguoi noi cham, keo dai vai tu, khong phai hat
+    slow = conf >= 0.85 and beat_of(path) < 0.5
+    return density >= 0.8 and conf >= 0.55 and sung < (0.25 if slow else 0.12)
+
+
+def beat_of(path):
+    """Nhip nhac trong clip ro den dau (0-1)."""
+    import music_pick
+    return music_pick.analyze(path).get("clear", 0.0)
+
+
+def is_lyrics(path, ws):
+    """Loi nghe duoc la loi bai hat (nhac nen co nguoi hat), khong phai nhan vat noi. Doan theo dau hieu, co the sai:
+    nguoi dung sua duoc tung doan intro o o 'Tieng intro' cua app."""
+    low = [re.sub(r"\W", "", w["w"].lower()) for w in ws]
+    run = best = 1
+    for p, q in zip(low, low[1:]):
+        run = run + 1 if p == q and q in ("la", "na", "oh", "ooh", "ah", "yeah", "hey", "da", "doo") else 1
+        best = max(best, run)
+    if best >= 3:       # "la la la"
+        return True
+    if beat_of(path) < 0.9 or any(w["w"].endswith("?") for w in ws):
+        return False
+    conf = sum(w.get("p", 1.0) for w in ws) / len(ws)
+    db = rms_track(path)
+    a_, b = int(ws[0]["s"] * 10), int(ws[-1]["e"] * 10)
+    said = {k for w in ws for k in range(int(w["s"] * 10), int(w["e"] * 10) + 1)}
+    gap = sorted(v for k, v in enumerate(db[a_:b], a_) if k not in said)
+    both = sorted(db[a_:b])
+    # nhac deu nhip, nghe khong ro loi, va giua cac tu am thanh khong he nho di
+    return conf < 0.75 and len(gap) > 3 and both[len(both) // 2] - gap[len(gap) // 2] < 2.0
 
 
 def probe_duration(path):
@@ -1337,7 +1402,7 @@ SHORT_CLIP = 23.0   # clip ngan hon muc nay: dung ca clip lam 1 intro
 
 def analyzed(path):
     """Da nghe + nhan mat clip nay chua (phan cham)."""
-    return all(os.path.exists(cache_path(path, k)) for k in ("ready", "cuts"))
+    return all(os.path.exists(cache_path(path, k)) for k in ("ready2", "cuts"))
 
 
 def analyze(path):
@@ -1345,12 +1410,48 @@ def analyze(path):
     if has_audio(path):
         words_of(path)
         rms_track(path)
+        beat_of(path)
     faces_of(path)
     thumbs(path)
     scene_cuts(path)
-    if n > SHORT_CLIP:      # clip ngan dung ca clip, khong can cham diem hinh
+    if n > NOVOICE_LEN + 1:     # clip ngan hon dung ca clip, khong can cham diem hinh
         look_track(path)
-    json.dump({"len": n}, open(cache_path(path, "ready"), "w"))
+    json.dump({"len": n}, open(cache_path(path, "ready2"), "w"))
+
+
+def quiet_window(path, ref=None):
+    """Clip khong co giong noi: chon (bat dau, ket thuc) cua NOVOICE_LEN giay dang xem nhat.
+    Uu tien hinh dep, thay ro nhan vat chinh (nhat la giay dau tien)."""
+    n = probe_duration(path)
+    if n <= NOVOICE_LEN + 1:
+        return 0.0, round(min(n, NOVOICE_LEN), 2)
+    cuts = scene_cuts(path)
+    last = n - NOVOICE_LEN - 1.0        # con du hinh cho luc chuyen canh
+    starts = {0.0} | {round(c + 1 / FPS, 3) for c in cuts if c <= last}
+    if len(starts) < 4:                 # clip 1 canh dai: thu moi giay
+        starts |= {float(k) for k in range(1, int(max(0, last)) + 1)}
+    look, ft = look_track(path), face_track(path, ref)
+    if look and look["v"]:
+        v, step = look["v"], look["step"]
+    else:
+        v, step = [0.0], n
+
+    def part(track, per, a_, b):
+        got = track[int(a_ / per):max(int(a_ / per) + 1, int(b / per + 0.999))]
+        return sum(got) / len(got) if got else 0.0
+    best = None
+    for s in sorted(starts):
+        e = s + NOVOICE_LEN
+        score = 0.65 * part(v, step, s, e) + 0.35 * part(v, step, s, s + 2)
+        if ft:
+            score += 1.2 * part(ft, 0.5, s, e) + 0.8 * part(ft, 0.5, s, s + 1)
+        if frozen_at(path, s, e) is not None:
+            score -= 3
+        if any(s + 0.1 < c < s + 0.7 for c in cuts):     # vua mo dau da nhay canh
+            score -= 0.4
+        if best is None or score > best[0] + 0.05:       # gan bang nhau: lay doan som hon
+            best = (score, s, e)
+    return best[1], round(best[2], 2)
 
 
 def segments(path, ref=None, earlier=False):
@@ -1358,10 +1459,10 @@ def segments(path, ref=None, earlier=False):
     Moi doan: start, end (het loi noi), next (cau sau bat dau), text, voice, whole, score,
     old (ban cu cua tool cung cat y het: ca clip ngan). `ref`: khuon mat nhan vat chinh (main_person)."""
     tag = hashlib.md5(json.dumps(ref).encode()).hexdigest()[:8]
-    if earlier:     # cach cat cua ban truoc (chua xet hinh dep), None neu chua tung cat
-        old = cache_path(path, "seg6" + tag)
-        return json.load(open(old, encoding="utf-8")) if os.path.exists(old) else None
-    cache = cache_path(path, "seg9" + tag)
+    if earlier:     # cach cat cua cac ban truoc: [danh sach doan], moi nhat truoc
+        olds = [cache_path(path, k + tag) for k in ("seg9", "seg6")]
+        return [json.load(open(f, encoding="utf-8")) for f in olds if os.path.exists(f)]
+    cache = cache_path(path, "seg10" + tag)
     if os.path.exists(cache):
         return json.load(open(cache, encoding="utf-8"))
     n = probe_duration(path)
@@ -1376,6 +1477,10 @@ def segments(path, ref=None, earlier=False):
             if last and last[-1]["w"].endswith("?") and words[-1]["e"] > end:
                 end = words[-1]["e"]        # khong dung o cau hoi khi phia sau con cau tra loi
         nxt = next((w["s"] for w in words if w["s"] > end), 0) if voice else 0
+        if not voice:
+            start, end = quiet_window(path, ref)
+            return {"start": start, "end": end, "next": 0, "voice": False, "whole": True, "score": 0,
+                    "old": start == 0, "text": ""}
         return {"start": 0.0, "end": end, "next": nxt, "voice": voice, "whole": True, "score": 0, "old": True,
                 "text": " ".join(w["w"] for w in words if w["e"] <= end + 0.01) if voice else ""}
 
@@ -1425,6 +1530,80 @@ def segments(path, ref=None, earlier=False):
     picked.sort(key=lambda c: c["start"])
     json.dump(picked, open(cache, "w", encoding="utf-8"), ensure_ascii=False)
     return picked
+
+
+def voice_doubt(path, g):
+    """Ly do nen nghe lai doan intro nay (tool khong chac la loi noi hay bai hat); "" neu kha chac.
+    Co y danh dau hoi du: bo sot te hon nghe thua vai doan."""
+    if not has_audio(path):
+        return ""
+    ws = words_of(path)
+    if g["voice"]:
+        ws = [w for w in ws if g["start"] - 0.2 <= w["s"] < g["end"]]
+    if not ws:
+        return ""
+    conf = sum(w.get("p", 1.0) for w in ws) / len(ws)
+    if g["voice"]:
+        if beat_of(path) >= 0.6:
+            return "tool đang giữ tiếng, nhưng clip có nhạc đều nhịp nên lời này có thể là bài hát"
+        return "tool đang giữ tiếng, nhưng nghe lời không rõ" if conf < 0.65 else ""
+    if len(ws) >= 5 and conf >= 0.4:
+        return "tool đang tắt tiếng, nhưng nghe được lời: “" + " ".join(w["w"] for w in ws[:14]) + "…”"
+    return ""
+
+
+def set_voice(g, path, keep, ref=None):
+    """Nguoi dung tu dat tieng intro cho 1 doan: keep=True giu giong nhan vat, False tat tieng. Tra ve doan moi."""
+    if keep == g["voice"]:
+        return g
+    if not keep:
+        if g["whole"]:
+            start, end = quiet_window(path, ref)
+        else:
+            start, end = g["start"], min(g["end"], g["start"] + NOVOICE_LEN)
+        return dict(g, start=start, end=end, next=0, voice=False, text="")
+    n = probe_duration(path)
+    words = words_of(path) if has_audio(path) else []
+    ends = [s_[-1]["e"] for s_ in sentences_of(words) if s_[-1]["e"] <= 18.0] if words else []
+    end = ends[-1] if ends else min(n, 18.0)
+    return dict(g, start=0.0, end=end, next=next((w["s"] for w in words if w["s"] > end), 0), voice=True,
+                text=" ".join(w["w"] for w in words if w["e"] <= end + 0.01))
+
+
+# ===================== AM LUONG =====================
+LOUD = -14.0        # do to chung cua moi video (LUFS), muc cac mang xa hoi dung
+PEAK = 0.78         # dinh am thanh toi da (-2.2 dB): chua cho cho viec nen AAC
+
+
+def loudness(path, start=0.0, length=0.0):
+    """Do to trung binh (LUFS) cua 1 doan; None neu im lang / khong do duoc."""
+    cut = (["-ss", f"{start:.3f}"] if start > 0 else []) + (["-t", f"{length:.3f}"] if length > 0 else [])
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", *cut, "-i", path, "-vn", "-af", "ebur128", "-f", "null", "-"],
+                       capture_output=True, text=True, errors="replace").stderr
+    got = re.findall(r"I:\s+(-?[\d.]+) LUFS", r)
+    return float(got[-1]) if got and float(got[-1]) > -60 else None
+
+
+def level_gain(path, start, length):
+    """Can tang/giam bao nhieu dB de doan nay to dung LOUD."""
+    v = loudness(path, start, length)
+    return 0.0 if v is None else max(-20.0, min(16.0, LOUD - v))
+
+
+def master(raw, out):
+    """Dua ca ban tron ve dung LOUD, chan dinh. Chi 1 muc tang chung nen khong lam nhac phap phong."""
+    v = loudness(raw)
+    gain = 0.0 if v is None else max(-20.0, min(20.0, LOUD - v))
+    for _ in range(4):
+        r = subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", raw, "-af",
+                            f"volume={gain:.2f}dB,aresample=192000,alimiter=limit={PEAK}:attack=5:release=80:level=disabled,"
+                            "aresample=48000", "-c:a", "pcm_s24le", out], stderr=subprocess.PIPE, text=True, errors="replace")
+        if r.returncode:
+            raise RuntimeError("ffmpeg loi (am luong):\n" + r.stderr[-1500:])
+        got = None if v is None else loudness(out)
+        if got is None or abs(LOUD - got) < 0.3 or gain >= 20:
+            return
+        gain = min(20.0, gain + LOUD - got)      # chan dinh lam nho di mot chut -> bu lai
 
 
 # ===================== DUNG VIDEO =====================
@@ -1559,6 +1738,7 @@ def build(a):
         sw, sh = map(int, pre.split(":")[:2])
     else:
         sw, sh = probe_video(a.intro)
+    fill = a.intro_fit == "auto" and 0.5 <= sw / sh <= 0.62     # clip quay doc: cho lap day man hinh
     subj = subject_box(a.intro, a.intro_start, seg, pre)
     if a.intro_focus >= 0:
         subj = dict(subj or {"eye": sh * 0.35, "head_top": 0.0, "face_h": 0.0}, cx=a.intro_focus * sw)
@@ -1571,7 +1751,7 @@ def build(a):
         wd = min(clip_len, a.intro_start + seg + 45) - w0   # clip dai: chi doi chieu vung xung quanh
         whole = detect_logos(a.intro, w0, wd, pre) if seg < wd * 0.7 else ()
         logos = detect_logos(a.intro, a.intro_start, seg, pre, confirmed=whole)
-    if a.intro_fit == "full":
+    if a.intro_fit != "crop":
         # khong cat: giu tron khung goc -> xoa moi logo (tru goc bo tron, giu nhu khung the)
         def corner_box(b):
             return (b[0] <= 2 or b[0] + b[2] >= sw - 2) and (b[1] <= 2 or b[1] + b[3] >= sh - 2) \
@@ -1589,6 +1769,8 @@ def build(a):
         sc = min(W / sw, ah / sh)
         fw, fh = int(sw * sc) // 2 * 2, int(sh * sc) // 2 * 2
         fy = area_top + (ah - fh) // 2
+        if fill:
+            frame_crop, fw, fh, fy = "lap day man hinh", W, H, 0
     else:
         frame_crop, delogos, logo_note = place_window(sw, sh, W, box_h, subj, logos, box_h)
         fy = area_top
@@ -1615,30 +1797,53 @@ def build(a):
     def pick(val, options):
         return rng.choice(list(options)) if val == "random" else val
     look = {
-        "intro_grade": pick(a.intro_grade, INTRO_GRADES),
+        "intro_grade": pick(a.intro_grade, usable("intro_grade", INTRO_GRADES)),
         "intro_motion": pick(a.intro_motion, INTRO_MOTION_WEIGHTS),
-        "intro_overlay": pick(a.intro_overlay, INTRO_OVERLAYS),
+        "intro_overlay": pick(a.intro_overlay, usable("intro_overlay", INTRO_OVERLAYS)),
         "product_grade": pick(a.product_grade, PRODUCT_GRADES),
         "product_motion": pick(a.product_motion, PRODUCT_MOTIONS),
         "product_overlay": pick(a.product_overlay, PRODUCT_OVERLAYS),
         "caption_anim": pick(a.caption_anim, CAPTION_ANIMS),
     }
     alpha, dy = CAPTION_ANIMS[look["caption_anim"]]
-    i_motion = INTRO_MOTIONS[look["intro_motion"]].format(W=W, L=zoom_len, bh=box_h)
+    # "full" = khong cat mat chut nao, ke ca do chuyen dong
+    i_motion = "null" if a.intro_fit == "full" else intro_motion(look["intro_motion"], zoom_len)
     p_motion = PRODUCT_MOTIONS[look["product_motion"]].format(W=W, H=H, P=prod_len)
 
     # caption la anh PNG (input cuoi), hien bang overlay; pad 24px cua anh tru vao khoang cach
     cap_fade = "" if alpha == "1" else ",fade=t=in:st=0:d=0.5:alpha=1"
+    cap_y = f"{fy}-{CAP_GAP}-h+24"
+    if fill and cap_png:    # chu nam de len hinh: tren dau nhan vat neu du cho, khong thi duoi cam
+        k = max(W / sw, H / sh)
+        head = subj["head_top"] * k - (sh * k - H) / 2 if subj else H
+        if head >= SAFE_TOP + cap_h - 48:
+            cap_y = str(SAFE_TOP - 24)
+        else:       # o thap ngang cot nut bam cua app -> xep chu hep lai
+            cap_text, cap_size = caption_layout(a.caption.replace("\\n", "\n"), CAP_LOW_W)
+            cap_h = render_caption(cap_text, cap_size, cap_png)[1]
+            cap_y = str(FILL_CAP_LOW)
+        shade_caption(cap_png)
     caption = (f"null[cv];[CAPIN]format=rgba{cap_fade}[cap];"
-               f"[cv][cap]overlay=x=(W-w)/2:y='{fy}-{CAP_GAP}-h+24+{dy}':eval=frame:eof_action=pass") if cap_png else "null"
-    if a.intro_fit == "full":
+               f"[cv][cap]overlay=x=(W-w)/2:y='{cap_y}+{dy}':eval=frame:eof_action=pass") if cap_png else "null"
+    if fill:
+        intro_v = (
+            # ---------- INTRO (clip doc): lap day man hinh ----------
+            f"[0:v]{vtrim},setpts=PTS-STARTPTS,fps={FPS},{crop}"
+            f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
+            f"crop={W}:{H}:'min(max({fx:.4f}*iw-ow/2,0),iw-ow)':(ih-oh)/2,"
+            f"{i_motion},{INTRO_GRADES[look['intro_grade']]},setsar=1[i0];"
+            + overlay_chain("i0", "i1", look["intro_overlay"], W, H, zoom_len, "io")
+            + "[i1]format=yuv420p," + caption + ","
+            f"{out_fx}format=yuv420p,setsar=1[iv];"
+        )
+    elif a.intro_fit != "crop":
         intro_v = (
             # ---------- INTRO (khong cat): nen mo + video nguyen khung ----------
             f"[0:v]{vtrim},setpts=PTS-STARTPTS,fps={FPS},{crop}"
             f"{INTRO_GRADES[look['intro_grade']]},setsar=1,split[ib][if];"
             f"[ib]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
-            f"gblur=sigma=36,eq=brightness=-0.2:saturation=0.85,vignette=PI/4[ib2];"
-            f"[if]scale={fw}:{fh},setsar=1[i0];"
+            f"gblur=sigma=36,eq=brightness=-0.13:saturation=0.85,vignette=PI/6[ib2];"
+            f"[if]scale={fw}:{fh},{i_motion},setsar=1[i0];"
             + overlay_chain("i0", "i1", look["intro_overlay"], fw, fh, zoom_len, "io")
             + f"[ib2][i1]overlay=(W-w)/2:{fy},format=yuv420p,"
             # caption tren nen mo: them bong cho de doc
@@ -1650,7 +1855,7 @@ def build(a):
             # ---------- INTRO (cat khung) ----------
             f"[0:v]{vtrim},setpts=PTS-STARTPTS,fps={FPS},{crop}"
             f"{frame_crop},scale={W}:{box_h},"
-            f"{i_motion},{INTRO_GRADES[look['intro_grade']]},vignette=PI/5,setsar=1[i0];"
+            f"{i_motion},{INTRO_GRADES[look['intro_grade']]},vignette=PI/7,setsar=1[i0];"
             + overlay_chain("i0", "i1", look["intro_overlay"], W, box_h, zoom_len, "io")
             + f"[i1]format=yuv420p,pad={W}:{H}:0:{fy}:black,"
             + caption + ","
@@ -1683,21 +1888,27 @@ def build(a):
     if fx_png:
         fc = fc.replace("[FXIN]", f"[{inputs.count('-i')}:v]")
         inputs += ["-loop", "1", "-framerate", str(FPS), "-t", f"{prod_len:.3f}", "-i", fx_png]
+    af = ""
     if voice:
         # ---------- AUDIO: co giong ----------
         # giong: giu tron den het cau, ngan them VOICE_TAIL roi fade out;
         # nhac (cua ban, hoac tieng goc canh san pham) vao sau khi het cau
         fade = MUSIC_FADE
+        # giong va nhac dua ve cung do to truoc khi tron, neu khong phan nay lan at phan kia
+        g_voice = level_gain(a.intro, a.intro_start, max(0.5, s_end - a.intro_start))
+        g_music = (level_gain(music["file"], 0, prod_len) if music else
+                   level_gain(a.music, max(0, a.music_start), prod_len) if a.music else
+                   level_gain(a.product, a.product_start, prod_len) if has_audio(a.product) else 0.0)
         if music:       # nhac dan vao trong luc chuyen canh, cao trao dung luc san pham hien ra
             src, fade = f"[2:a]atrim=0:{prod_len:.3f},", music["fade"]
         elif a.music:
             src = f"[2:a]atrim=start={max(0, a.music_start)}:duration={prod_len},"
         else:
             src = f"{prod_a}atrim=start={a.product_start}:duration={prod_len},"
-        fc += (
-            f"[{ai}:a]atrim=0:{a_end - a.intro_start:.3f},asetpts=PTS-STARTPTS,afade=t=in:d=0.06,"
+        af += (
+            f"[{ai}:a]atrim=0:{a_end - a.intro_start:.3f},asetpts=PTS-STARTPTS,volume={g_voice:.2f}dB,afade=t=in:d=0.06,"
             f"afade=t=out:st={s_end - a.intro_start:.3f}:d={max(0.05, a_end - s_end):.3f}[ia];"
-            f"{src}asetpts=PTS-STARTPTS,volume={a.music_volume},"
+            f"{src}asetpts=PTS-STARTPTS,volume={g_music:.2f}dB,volume={a.music_volume},"
             f"afade=t=in:curve=qsin:st={music_in:.3f}:d={fade:.3f},"
             f"afade=t=out:st={max(0, prod_len - 1.2):.3f}:d=1.2,"
             f"adelay={int(intro_len * 1000)}:all=1[pa];"
@@ -1705,7 +1916,7 @@ def build(a):
         )
     elif a.music:
         # ---------- AUDIO: khong giong + co nhac -> tat tieng intro, nhac chay tu dau ----------
-        fc += (
+        af += (
             f"[2:a]atrim=start={0 if music else max(0, a.music_start)}:duration={total:.3f},asetpts=PTS-STARTPTS,"
             f"volume={a.music_volume},afade=t=in:d={music['fade'] if music else 0.4},"
             f"afade=t=out:st={max(0, total - 1.2):.3f}:d=1.2[a]"
@@ -1713,7 +1924,7 @@ def build(a):
     else:
         # ---------- AUDIO: khong giong + khong co nhac -> intro im, tieng goc san pham vao sau ----------
         print("CANH BAO: intro khong co giong va chua co nhac (--music) -> phan intro se im lang")
-        fc += (
+        af += (
             f"{prod_a}atrim=start={a.product_start}:duration={prod_len},asetpts=PTS-STARTPTS,"
             f"volume={a.music_volume},afade=t=in:d=0.6,"
             f"afade=t=out:st={max(0, prod_len - 1.2):.3f}:d=1.2,"
@@ -1722,21 +1933,32 @@ def build(a):
     cpu_x = f"[iv][pv]xfade=transition={xf}:duration={T}:offset={intro_len:.3f}[v]"
 
     def cmd(dev):
-        g = fc.replace("[XFADE]", gpu_xfade(name, T, intro_len) if dev else cpu_x)
+        g = fc.replace("[XFADE];", gpu_xfade(name, T, intro_len) if dev else cpu_x)
         hw = ["-init_hw_device", f"opencl=ocl:{dev}", "-filter_hw_device", "ocl"] if dev else []
         return ["ffmpeg", "-v", "error", "-y", *hw, *inputs,
-           "-filter_complex", g + ";[a]loudnorm=I=-14:TP=-1.5:LRA=11,aresample=48000[ao]",
-           "-map", "[v]", "-map", "[ao]", "-t", f"{total:.3f}",
+           "-i", mix, "-filter_complex", g,
+           "-map", "[v]", "-map", f"{inputs.count('-i')}:a", "-t", f"{total:.3f}",
            "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-maxrate", "16M", "-bufsize", "32M", "-pix_fmt", "yuv420p",
            "-profile:v", "high", "-r", str(FPS), "-ar", "48000",
            "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", a.out]
-    r = subprocess.run(cmd(gpu), stderr=subprocess.PIPE, text=True, errors="replace")
-    if r.returncode != 0 and gpu:       # card do hoa truc trac giua chung -> lam lai bang kieu thay the
-        print(f"card do hoa loi -> lam lai bang kieu thay the '{xf}'")
-        r = subprocess.run(cmd(""), stderr=subprocess.PIPE, text=True, errors="replace")
-    for tmp in (cap_png, fx_png, cleaned, music and music["file"]):
-        if tmp and os.path.exists(tmp):
-            os.unlink(tmp)
+    # tieng lam rieng truoc: do duoc do to that cua ban tron roi moi chinh, thay vi doan trong luc chay
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f1, \
+            tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f2:
+        raw, mix = f1.name, f2.name
+    try:
+        r = subprocess.run(["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex", af, "-map", "[a]",
+                            "-t", f"{total:.3f}", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le", raw],
+                           stderr=subprocess.PIPE, text=True, errors="replace")
+        if r.returncode == 0:
+            master(raw, mix)
+            r = subprocess.run(cmd(gpu), stderr=subprocess.PIPE, text=True, errors="replace")
+            if r.returncode != 0 and gpu:       # card do hoa truc trac giua chung -> lam lai bang kieu thay the
+                print(f"card do hoa loi -> lam lai bang kieu thay the '{xf}'")
+                r = subprocess.run(cmd(""), stderr=subprocess.PIPE, text=True, errors="replace")
+    finally:
+        for tmp in (cap_png, fx_png, cleaned, music and music["file"], raw, mix):
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
     if r.returncode != 0:
         raise RuntimeError("ffmpeg loi:\n" + r.stderr[-1500:])
     if pre and not a.intro_crop:
@@ -1769,8 +1991,9 @@ def make_parser():
                         "mute: tat tieng intro, nhac chay tu dau")
     p.add_argument("--intro-crop", default="", help="crop w:h:x:y neu clip goc co vien/chu")
     p.add_argument("--intro-box-h", type=int, default=BOX_H)
-    p.add_argument("--intro-fit", default="full", choices=["crop", "full"],
-                   help="crop: cat khung theo nhan vat; full: giu nguyen khung goc + nen mo")
+    p.add_argument("--intro-fit", default="auto", choices=["auto", "crop", "full"],
+                   help="auto: clip doc lap day man hinh, clip ngang/vuong giu nguyen khung; "
+                        "crop: cat khung theo nhan vat; full: luon giu nguyen khung goc + nen mo")
     p.add_argument("--keep-logo", action="store_true",
                    help="tat tu dong cat vien den / tranh-xoa logo o intro")
     p.add_argument("--intro-focus", type=float, default=-1,

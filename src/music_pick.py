@@ -196,7 +196,7 @@ def _rank(v):
     return np.clip((v - lo) / (hi - lo + 1e-9), 0, 1)
 
 
-def spots(path, need, lead=0.5, top=3):
+def spots(path, need, lead=0.5, top=5):
     """Cac moc cao trao [{"t", "score"}]. need: can bao nhieu giay nhac tu moc do;
     lead: can bao nhieu giay nhac truoc moc (doan dan vao)."""
     m = analyze(path)
@@ -233,12 +233,16 @@ def spots(path, need, lead=0.5, top=3):
     out.sort(key=lambda x: (-x[0], x[1]))
     if not out:
         return [{"t": round(m["a"], 3), "score": 0.0}]
+    full = np.percentile(db, 90) - 3
+
+    def good(s, i):     # sat diem doan hay nhat, hoac kem hon mot chut nhung to het co (diep khuc khac cua bai)
+        return s >= out[0][0] - 0.22 or (s >= out[0][0] - 0.4 and float(db[i:i + 20].mean()) >= full)
     picked = [out[0]]
     gap = max(6.0, min(need, 15.0) * 0.6)
     while len(picked) < top:
         best = None
         for s, t, i in out:
-            if any(abs(t - p[1]) < gap for p in picked) or s < out[0][0] - 0.22:
+            if any(abs(t - p[1]) < gap for p in picked) or not good(s, i):
                 continue
             same = 0.0      # nghe giong het doan da chon (diep khuc lap lai) -> uu tien doan khac
             for p in picked:

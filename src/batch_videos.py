@@ -8,6 +8,7 @@ Cau truc thu muc du an:
   4_video_xuat/   video xuat ra (tu tao)
   captions_rieng.json   caption rieng cho tung doan intro (app tu tao), {ma doan: caption}
   nhac_giay.json        giay bat dau nhac tu dat cho tung video (app tu tao), {ma video: {music, start}}
+  giong_rieng.json      tieng intro tu dat cho tung doan (app tu tao), {ma doan: true giu giong / false tat tieng}
   nhac_rieng.json       nhac chon rieng cho tung video (app tu tao), {ma video: ten bai, "" = khong nhac}
 
 Cach ghep:
@@ -38,8 +39,8 @@ LOOK = {
     "product_grade": (list(bv.PRODUCT_GRADES), 0.7),
     "product_overlay": (list(bv.PRODUCT_OVERLAYS), 3.0),
     "product_motion": (list(bv.PRODUCT_MOTIONS), 2.0),
-    "intro_grade": (list(bv.INTRO_GRADES), 2.0),
-    "intro_overlay": (list(bv.INTRO_OVERLAYS), 1.5),
+    "intro_grade": (bv.usable("intro_grade", bv.INTRO_GRADES), 2.0),
+    "intro_overlay": (bv.usable("intro_overlay", bv.INTRO_OVERLAYS), 1.5),
     "intro_motion": (list(bv.INTRO_MOTIONS), 0.5),
     "caption_anim": (list(bv.CAPTION_ANIMS), 0.5),
 }
@@ -78,7 +79,8 @@ def save_record(project, job):
     rec[os.path.basename(job["out"])] = {k: job[k] for k in ("look", "caption")} | {
         "intro": os.path.basename(job["intro"]), "product": os.path.basename(job["product"]),
         "music": os.path.basename(job["music"]), "own_music": job["own_music"],
-        "music_at": job["at"], "own_at": job["own_at"]}
+        "music_at": job["at"], "own_at": job["own_at"],
+        "voice": job["seg"]["voice"], "own_voice": job["own_voice"]}
     tmp = record_path(project) + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(rec, f, ensure_ascii=False, indent=1)
@@ -90,7 +92,14 @@ def flip_key(look):
 
 
 def valid_look(look):
-    return isinstance(look, dict) and all(look.get(k) in v for k, (v, _) in LOOK.items())
+    return isinstance(look, dict) and all(look.get(k) in v or look.get(k) in bv.RETIRED.get(k, ())
+                                          for k, (v, _) in LOOK.items())
+
+
+def fresh_look(look, name):
+    """Lam lai video cu: thay cac mau / lop phu da bo bang cai con dung, phan con lai giu nguyen."""
+    rng = random.Random(name)
+    return {k: rng.choice(LOOK[k][0]) if v in bv.RETIRED.get(k, ()) else v for k, v in look.items()}
 
 
 def pick_look(name, intro, product, used):
@@ -144,6 +153,29 @@ def sensitive(text):
         hit = re.search(rf"\b(?:{rx})\b", text, re.I)
         if hit:
             out.append(f"{k} (“{hit[0]}”)")
+    return out
+
+
+DULL = set("omg oh my god wow i we you need want love like this that it these so much very cute cool nice amazing "
+           "beautiful perfect best awesome must have get yours now check out look at the a an is just here buy "
+           "new great good really".split())
+
+
+def hook_tips(text):
+    """Nhac khi hook co loi co ban (dai, chao hoi, chung chung). Chi la goi y, khong doan duoc video nao se nhieu nguoi xem."""
+    flat = text.replace("\\n", " ")
+    ws = re.findall(r"[^\W_]+(?:['’][^\W_]+)*", flat.lower())
+    out = []
+    if not ws:
+        return out
+    if len(ws) > 14:
+        out.append(f"dài {len(ws)} từ, khó đọc kịp trong 3 giây đầu (nên dưới 12 từ)")
+    if re.match(r"\s*(hey|hi|hello|what'?s up|welcome|good morning)\b", flat, re.I):
+        out.append("mở đầu bằng lời chào, nên vào thẳng ý chính")
+    if re.search(r"stop scrolling|don'?t scroll|in (this|today'?s) (video|reel)|wait (for|till|until) (the|it)", flat, re.I):
+        out.append("câu đã quá quen hoặc chỉ xin người ta xem tiếp, nên nói luôn điều hấp dẫn")
+    if all(w in DULL for w in ws):
+        out.append("chung chung, sản phẩm nào cũng dùng được; nên nhắc tới nhân vật, người xem hoặc một chi tiết cụ thể")
     return out
 
 
@@ -210,6 +242,26 @@ def set_own_music(project, keys, name):
             del at[k]           # doi bai -> so giay cua bai cu khong con dung
             write_json(os.path.join(project, "nhac_giay.json"), at)
     write_json(os.path.join(project, "nhac_rieng.json"), d)
+
+
+def own_voice(project):
+    """Tieng intro tu dat: {ma doan intro: true = giu giong nhan vat, false = tat tieng}; khong co = tool tu nghe."""
+    try:
+        d = json.load(open(os.path.join(project, "giong_rieng.json"), encoding="utf-8"))
+        return {k: v for k, v in d.items() if isinstance(v, bool)}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def set_own_voice(project, seg_ids, keep):
+    """keep: True / False / None (tool tu nghe)."""
+    d = own_voice(project)
+    for k in seg_ids:
+        if keep is None:
+            d.pop(k, None)
+        else:
+            d[k] = keep
+    write_json(os.path.join(project, "giong_rieng.json"), d)
 
 
 def write_json(f, d):
@@ -291,13 +343,15 @@ def person_of(project, intros):
     return ref
 
 
-def pieces(intro, max_segs, ref=None, made=()):
+def pieces(intro, max_segs, ref=None, made=(), voices=None):
     """Cac doan intro cua 1 clip, gan ma on dinh (ten clip + moc bat dau)."""
     # `made`: ten cac video da xuat. Clip da co video cat theo ban truoc -> giu nguyen cach cat cu,
     # neu khong danh sach se doi va video da lam bi lac mat
-    segs = (bv.segments(intro, ref, earlier=True) if made else None) or []
-    ids = [f"{short(intro)}_{int(g['start']) // 60:02d}m{int(g['start']) % 60:02d}s__" for g in segs if not g["whole"]]
-    if not any(f.startswith(i) for i in ids for f in made):
+    for segs in bv.segments(intro, ref, earlier=True) if made else []:
+        ids = [f"{short(intro)}_{int(g['start']) // 60:02d}m{int(g['start']) % 60:02d}s__" for g in segs if not g["whole"]]
+        if any(f.startswith(i) for i in ids for f in made):
+            break
+    else:
         segs = bv.segments(intro, ref)
     if len(segs) > max_segs:
         segs = sorted(sorted(segs, key=lambda x: -x["score"])[:max_segs], key=lambda x: x["start"])
@@ -305,7 +359,10 @@ def pieces(intro, max_segs, ref=None, made=()):
     for g in segs:
         t = int(g["start"])
         sid = short(intro) + ("" if g["whole"] else f"_{t // 60:02d}m{t % 60:02d}s")
-        out.append(dict(g, id=sid, intro=intro, warn=sensitive(g["text"])))
+        if sid in (voices or {}):
+            g = bv.set_voice(g, intro, voices[sid], ref)
+        doubt = "" if sid in (voices or {}) else bv.voice_doubt(intro, g)
+        out.append(dict(g, id=sid, intro=intro, warn=sensitive(g["text"]), doubt=doubt))
     return out
 
 
@@ -330,7 +387,8 @@ def plan(project, mode="cross", max_segs=10, skip=(), hook=False):
             bv.analyze(p)
     ref = person_of(project, intros)
     made = [f for f in os.listdir(out_dir) if f.endswith(".mp4")] if os.path.isdir(out_dir) else []
-    parts = [g for p in intros for g in pieces(p, max_segs, ref, made)]
+    voices = own_voice(project)
+    parts = [g for p in intros for g in pieces(p, max_segs, ref, made, voices)]
     rounds = len(flips) if mode == "cross" else 1
     # xen ke: moi vong di het cac doan intro, moi doan gap 1 clip san pham khac
     pairs = [(i, (i + k) % len(flips)) for k in range(rounds) for i in range(len(parts))]
@@ -378,10 +436,13 @@ def plan(project, mode="cross", max_segs=10, skip=(), hook=False):
             stale = stale or not rec.get("own_at") or abs(rec.get("music_at", -1) - at) > 0.01
         elif done and rec.get("own_at"):
             stale = True
+        # tieng intro duoc dat lai sau khi lam video -> can lam lai
+        if done and (g["id"] in voices or rec.get("own_voice")):
+            stale = stale or rec.get("voice") != g["voice"]
         # video da lam: hien dung doan nhac dang co trong video (ban cu khong ghi lai -> None)
         shown = rec.get("music_at") if done and not stale else at
         jobs.append({
-            "at": at, "own_at": own_at, "shown_at": shown, "key": key, "own_music": mine, "stale": stale,
+            "own_voice": g["id"] in voices, "at": at, "own_at": own_at, "shown_at": shown, "key": key, "own_music": mine, "stale": stale,
             "n": n + 1, "intro": g["intro"], "seg": g, "product": flip,
             "music": song,
             # (i + vong) -> cung 1 intro o cac vong khac nhau nhan caption khac nhau
@@ -401,6 +462,10 @@ def plan(project, mode="cross", max_segs=10, skip=(), hook=False):
             used.append((a, b, j["look"]))      # known=False: video ban cu, khong ro hieu ung
         else:
             j["known"] = True
+    for j in jobs:
+        j["tips"] = hook_tips(j["caption"])
+    if hook and len(jobs) >= 4 and len({j["caption"] for j in jobs}) == 1:
+        warn.append(f"Cả {len(jobs)} video đang dùng chung 1 hook, nên thêm vài câu khác.")
     if lost:
         warn.append("Không thấy bài nhạc đã chọn: " + ", ".join(sorted(lost)) + " (tạm dùng nhạc tự động).")
     return jobs, missing, warn
@@ -423,6 +488,8 @@ def build_args(job, music_volume=1.0, extra=(), plain_flip=False):
     args += [f"--intro-start={g['start']}", f"--intro-audio={'voice' if g['voice'] else 'mute'}"]
     if g["voice"]:
         args += [f"--speech-end={g['end']}", f"--next-word={g['next']}"]
+    elif g["end"] > g["start"]:
+        args += [f"--intro-end={g['end']}"]
     look = dict(job["look"])
     if plain_flip:      # giu nguyen mau clip san pham
         look.update(product_grade="clean", product_motion="static", product_overlay="none")
@@ -434,6 +501,7 @@ def render(project, job, music_volume=1.0, extra=(), plain_flip=False):
     """Lam 1 video: render ra ten tam, xong moi doi ten -> loi giua chung khong mat video cu."""
     os.makedirs(os.path.join(project, OUT_DIR), exist_ok=True)
     part = job["out"] + PART
+    job["look"] = fresh_look(job["look"], os.path.basename(job["out"]))
     try:
         bv.main(build_args(job, music_volume, extra, plain_flip))
         os.replace(part, job["out"])
@@ -501,6 +569,10 @@ def main():
               f"{'  (da co, bo qua)' if skip else ''}")
         if j["seg"]["warn"]:
             print("     ! noi dung nhay cam:", "; ".join(j["seg"]["warn"]))
+        if j["seg"]["doubt"]:
+            print("     ! nen nghe lai:", j["seg"]["doubt"])
+        if j["tips"]:
+            print("     ! hook:", "; ".join(j["tips"]))
         if a.dry_run or skip:
             continue
         try:
