@@ -27,21 +27,27 @@ EMOJI_FONT = "C:/Windows/Fonts/seguiemj.ttf"
 CAPTION_COLOR = (242, 198, 15)    # vang cam nhu video mau
 CAPTION_SHADOW = (180, 24, 28)    # bong do lech xuong-phai
 # ---- Bo cuc 1080x1920 (theo video mau + vung an toan Reels/TikTok/Shorts) ----
-#  0-250    : vung an toan tren (thanh "Reels"/"For You", nut camera) -> khong dat chu
-#  250-520  : caption (bat dau tu 250, tu thu nho chu neu dai)
-#  ngay duoi caption (+50px) -> khung intro: day sat len theo do cao caption, caption
-#            ngan thi khung cang cao -> phu de goc trong clip it bi mo ta bai dang de len
-#  1700+    : giao dien app (ten trang, mo ta, nut) -> khung intro khong xuong qua day
-BOX_Y = 558           # khong gan caption: van chua trong cho de tu chen hook 3 dong sau
+#  0-220    : thanh "Dang theo doi / Danh cho ban" cua app -> khong dat chu
+#  285-1635 : khung 4:5 ma bang tin (feed) cat ra -> moi thu quan trong nam trong day
+#  300-570  : hook (bat dau tu 300 de nam tron trong khung 4:5, tu thu nho chu neu dai)
+#  ngay duoi hook (+50px) -> khung intro, dat sat len tren: mat nhan vat roi vao vung
+#            "diem nhin dau tien" (~700-900), phu de goc cua clip roi vao vung phu de (~1040-1200)
+#  1560+    : ten trang + mo ta; cot nut tim/binh luan ben phai (x >= 930, y 860-1560)
+BOX_Y = 608           # khong gan caption: van chua trong cho de tu chen hook 3 dong sau
 BOX_H = 1130          # chieu cao toi da khung intro o che do cat
-SAFE_TOP = 250
-CAP_MAX_H = 270       # khoi caption cao toi da (250..520)
+SAFE_TOP = 300
+FEED_TOP, FEED_BOTTOM = 285, 1635   # khung 4:5 tren bang tin (1080x1350 o giua)
+UI_BOTTOM = 1560      # tu day xuong: ten trang + mo ta bai dang de len hinh
+SUB_ZONE = (1040, 1200)   # vung phu de an toan (tren mo ta, trong khung 4:5)
+CAP_MAX_H = 270       # khoi caption cao toi da (300..570)
 CAP_GAP = 50          # khoang cach day caption -> khung intro
 CAP_LOW_W = 620       # caption dat thap (tren hinh lap day): chua 230px ben phai cho cot nut tim / binh luan
 CAP_MAX_W = 920       # be rong toi da 1 dong caption (chua le 80px moi ben)
 CAP_SIZES = (72, 40)  # co chu lon nhat / nho nhat
 FILL_CAP_LOW = 1100   # intro lap day, mat nam cao: dat caption tu day (duoi mat, tren giao dien app)
-FIT_BOTTOM = 1700     # day khung intro khong xuong qua day (vung giao dien app)
+FIT_BOTTOM = FEED_BOTTOM   # day khung intro khong xuong qua day khung 4:5 (vung giao dien app)
+SUB_LIMIT = 1500      # day phu de goc khong nen thap hon day (mo ta dai 2-3 dong lan len)
+SHIFT_MAX = 160       # intro doc: phu de goc qua thap -> nhich hinh len toi da bay nhieu px
 BREATH = 0.3      # nghi sau khi het cau truoc khi chuyen canh
 VOICE_TAIL = 0.6  # giu am thanh goc sau tu cuoi (ngan giong), fade out
 MUSIC_FADE = 2.0  # tieng goc clip san pham fade in
@@ -392,6 +398,108 @@ def subject_box_skin(path, start, dur, crop=""):
     face_h = 1.35 * fw_
     return {"cx": cx * k, "eye": (top + 0.42 * face_h) * k,
             "head_top": max(0.0, (top - 0.55 * fw_) * k), "face_h": face_h * k}
+
+
+def subtitle_band(path, start, dur, crop=""):
+    """Phu de dot san trong clip (chu sang co vien toi, nam giua, lap lai qua nhieu khung)
+    -> (tren, duoi) theo ti le chieu cao khung (sau crop), hoac None.
+    Chi tim o nua duoi khung. Doan theo hinh dang chu, co the nham (ao soc, bien hieu)."""
+    try:
+        import numpy as np
+    except ImportError:
+        return None
+    n, sw_ = 20, 360
+    w, h = probe_video(path) if not crop else map(int, crop.split(":")[:2])
+    fh = round(sw_ * h / w / 2) * 2
+    vf = (f"crop={crop}," if crop else "") + f"fps={n / max(dur, 0.5):.4f},scale={sw_}:{fh},format=rgb24"
+    r = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(start), "-t", str(dur), "-i", path,
+                        "-an", "-vf", vf, "-f", "rawvideo", "-"], capture_output=True)
+    raw = np.frombuffer(r.stdout, np.uint8)
+    t = raw.size // (sw_ * fh * 3)
+    if t < 4:
+        return None
+    y0 = fh // 2
+    hits = np.zeros(fh - y0)
+    for fr in raw[: t * sw_ * fh * 3].reshape(t, fh, sw_, 3)[:, y0:].astype(np.int16):
+        lo = fr.min(axis=2)
+        bright = (lo > 205) | ((fr[..., 0] > 200) & (fr[..., 1] > 170) & (fr[..., 2] < 110))  # trang / vang
+        dark = fr.max(axis=2) < 70
+        near = dark.copy()                                     # chu co vien / bong toi sat ben
+        for d in (1, 2):
+            near[d:] |= dark[:-d]; near[:-d] |= dark[d:]
+            near[:, d:] |= dark[:, :-d]; near[:, :-d] |= dark[:, d:]
+        stroke = bright & near
+        mid = stroke[:, sw_ // 10: sw_ - sw_ // 10]
+        flips = np.abs(np.diff(stroke.astype(np.int8), axis=1)).sum(axis=1)
+        side = stroke[:, : sw_ // 10].sum(axis=1) + stroke[:, sw_ - sw_ // 10:].sum(axis=1)
+        row = (mid.sum(axis=1) > 0.02 * sw_) & (flips >= 10) & (side < mid.sum(axis=1) * 0.25)
+        hits += row
+    rows = np.where(hits >= max(3, 0.3 * t))[0]
+    if rows.size < 3:
+        return None
+    # lay cum dong lien nhau thap nhat (dong phu de duoi cung)
+    groups = np.split(rows, np.where(np.diff(rows) > 4)[0] + 1)
+    g = max((g for g in groups if g.size >= 3), key=lambda g: g[-1], default=None)
+    if g is None or g[-1] - g[0] > 0.25 * fh:
+        return None
+    return (y0 + g[0]) / fh, (y0 + g[-1] + 1) / fh
+
+
+def zone_preview(video, png):
+    """Ve 5 vung an toan (TikTok/Reels/Shorts) len 2 khung hinh cua video (intro, san pham)
+    -> anh PNG de kiem tra truoc khi dang. Tra ve duong dan anh."""
+    from PIL import Image, ImageDraw, ImageFont
+    dur = probe_duration(video)
+    def bold(size):
+        f = ImageFont.truetype(FONT, size)
+        try:
+            f.set_variation_by_name(b"Bold")
+        except Exception:
+            pass
+        return f
+    font, big = bold(40), bold(52)
+    zones = [   # (ten, hop, mau, to nen, nhan o tren / duoi)
+        ("App che", (0, 0, W, 220), (255, 70, 70), True, "bottom"),
+        ("App che (tên trang, mô tả)", (0, UI_BOTTOM, W, H), (255, 70, 70), True, "top"),
+        ("", (930, 860, W, UI_BOTTOM), (255, 70, 70), True, ""),
+        ("1 Vùng an toàn", (60, FEED_TOP, 930, UI_BOTTOM), (60, 210, 100), False, "inbottom"),
+        ("2 Điểm nhìn đầu tiên", (300, 680, 780, 900), (250, 210, 30), False, "top"),
+        ("3 Hook", (60, SAFE_TOP, 1020, SAFE_TOP + CAP_MAX_H), (255, 160, 20), False, "top"),
+        ("4 Phụ đề", (90, SUB_ZONE[0], 900, SUB_ZONE[1]), (255, 90, 90), False, "top"),
+        ("5 Khung 4:5 trên bảng tin", (4, FEED_TOP, W - 4, FEED_BOTTOM), (70, 150, 255), False, "under"),
+    ]
+    shots = []
+    for t in (min(1.5, dur * 0.1), dur * 0.75):
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+            p = f.name
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{t:.2f}", "-i", video,
+                        "-frames:v", "1", "-vf", f"scale={W}:{H}", p], check=True)
+        im = Image.open(p).convert("RGB")
+        os.remove(p)
+        d = ImageDraw.Draw(im, "RGBA")
+        for name, box, col, fill, where in zones:
+            if fill:
+                d.rectangle(box, fill=col + (90,))
+            else:
+                d.rectangle(box, outline=col + (255,), width=6)
+        for name, box, col, fill, where in zones:     # nhan ve sau cung de khong bi vien de len
+            if not name:
+                continue
+            ty = {"top": box[1] + 10, "bottom": box[3] - 58, "inbottom": box[3] - 62,
+                  "under": box[3] + 10}[where]
+            tx = box[0] + 14
+            tw = d.textlength(name, font=font)
+            d.rectangle((tx - 8, ty - 4, tx + tw + 8, ty + 50), fill=(0, 0, 0, 200))
+            d.text((tx, ty), name, font=font, fill=col + (255,))
+        shots.append(im)
+    out = Image.new("RGB", (W * 2 + 40, H + 90), (24, 24, 24))
+    dd = ImageDraw.Draw(out)
+    for i, (im, lab) in enumerate(zip(shots, ("Phần intro", "Phần sản phẩm"))):
+        out.paste(im, (i * (W + 40), 90))
+        dd.text((i * (W + 40) + 10, 22), lab, font=big, fill=(235, 235, 235))
+    out = out.resize((out.width // 2, out.height // 2), Image.LANCZOS)
+    out.save(png)
+    return png
 
 
 def _cap_font(size):
@@ -1743,6 +1851,20 @@ def build(a):
     if a.intro_focus >= 0:
         subj = dict(subj or {"eye": sh * 0.35, "head_top": 0.0, "face_h": 0.0}, cx=a.intro_focus * sw)
     fx = subj["cx"] / sw if subj else 0.5
+    # intro doc lap day: phu de goc qua thap (bi ten trang / mo ta che) -> nhich hinh len
+    shift, sub_top = 0, None
+    if fill:
+        kf = max(W / sw, H / sh)
+        to_out = lambda y: y * kf - (sh * kf - H) / 2            # noqa: E731  toa do goc -> khung ra
+        band = subtitle_band(a.intro, a.intro_start, seg, pre)
+        if band:
+            s_top, s_bot = to_out(band[0] * sh), to_out(band[1] * sh)
+            if s_bot > SUB_LIMIT:      # chua them cho mo ta 2-3 dong
+                room = to_out(subj["head_top"]) - 20 if subj else SHIFT_MAX
+                shift = int(min(SHIFT_MAX, s_bot - (SUB_LIMIT - 20), max(0, room))) // 2 * 2
+                if shift < 16:
+                    shift = 0
+            sub_top = s_top - shift
     # ----- logo: tranh bang cach dich/phong khung, khong duoc thi xoa (delogo) -----
     if a.keep_logo:
         logos = []
@@ -1768,7 +1890,9 @@ def build(a):
         ah = FIT_BOTTOM - area_top
         sc = min(W / sw, ah / sh)
         fw, fh = int(sw * sc) // 2 * 2, int(sh * sc) // 2 * 2
-        fy = area_top + (ah - fh) // 2
+        # dat sat ngay duoi hook: mat roi vao vung nhin dau tien, phu de goc vao vung phu de,
+        # phan trong con lai o duoi (bi ten trang / mo ta che) thay vi o giua
+        fy = area_top
         if fill:
             frame_crop, fw, fh, fy = "lap day man hinh", W, H, 0
     else:
@@ -1815,13 +1939,20 @@ def build(a):
     cap_y = f"{fy}-{CAP_GAP}-h+24"
     if fill and cap_png:    # chu nam de len hinh: tren dau nhan vat neu du cho, khong thi duoi cam
         k = max(W / sw, H / sh)
-        head = subj["head_top"] * k - (sh * k - H) / 2 if subj else H
+        head = subj["head_top"] * k - (sh * k - H) / 2 - shift if subj else H
         if head >= SAFE_TOP + cap_h - 48:
             cap_y = str(SAFE_TOP - 24)
         else:       # o thap ngang cot nut bam cua app -> xep chu hep lai
             cap_text, cap_size = caption_layout(a.caption.replace("\\n", "\n"), CAP_LOW_W)
             cap_h = render_caption(cap_text, cap_size, cap_png)[1]
-            cap_y = str(FILL_CAP_LOW)
+            y_low = FILL_CAP_LOW
+            if sub_top is not None and y_low + cap_h - 24 > sub_top - 10:   # dung phu de goc
+                s_bot = sub_top + (band[1] - band[0]) * sh * kf
+                if sub_top - 10 - cap_h + 24 >= 900:
+                    y_low = int(sub_top - 10 - cap_h + 24)                 # ngay tren phu de
+                elif s_bot + 10 + cap_h - 24 <= UI_BOTTOM:
+                    y_low = int(s_bot + 10 - 24)                           # ngay duoi phu de
+            cap_y = str(y_low)
         shade_caption(cap_png)
     caption = (f"null[cv];[CAPIN]format=rgba{cap_fade}[cap];"
                f"[cv][cap]overlay=x=(W-w)/2:y='{cap_y}+{dy}':eval=frame:eof_action=pass") if cap_png else "null"
@@ -1831,7 +1962,10 @@ def build(a):
             f"[0:v]{vtrim},setpts=PTS-STARTPTS,fps={FPS},{crop}"
             f"scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
             f"crop={W}:{H}:'min(max({fx:.4f}*iw-ow/2,0),iw-ow)':(ih-oh)/2,"
-            f"{i_motion},{INTRO_GRADES[look['intro_grade']]},setsar=1[i0];"
+            # nhich len `shift` px; dai trong o day (ten trang / mo ta che) lap bang hinh mo
+            + (f"split[sa][sb];[sb]gblur=sigma=30,eq=brightness=-0.1[sbg];"
+               f"[sa]crop={W}:{H - shift}:0:{shift}[sfg];[sbg][sfg]overlay=0:0," if shift else "")
+            + f"{i_motion},{INTRO_GRADES[look['intro_grade']]},setsar=1[i0];"
             + overlay_chain("i0", "i1", look["intro_overlay"], W, H, zoom_len, "io")
             + "[i1]format=yuv420p," + caption + ","
             f"{out_fx}format=yuv420p,setsar=1[iv];"
@@ -1965,7 +2099,8 @@ def build(a):
         print(f"vien den: da cat ({pre})")
     if logo_note:
         print(f"logo: {logo_note}")
-    print(f"khung: intro {frame_crop} (nhan vat x={fx:.2f}), {f'caption co {cap_size}' if cap_png else 'khong gan caption'}, "
+    print(f"khung: intro {frame_crop}{f', nhich len {shift}px cho phu de goc' if shift else ''} "
+          f"(nhan vat x={fx:.2f}), {f'caption co {cap_size}' if cap_png else 'khong gan caption'}, "
           f"san pham {'lap day 9:16' if pw / ph <= 0.75 else 'nen mo'}")
     print("look: " + ", ".join(f"{k}={v}" for k, v in look.items()))
     if music:

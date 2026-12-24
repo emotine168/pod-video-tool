@@ -246,6 +246,7 @@ class App(tk.Tk):
         self.b_stop.pack(side="left", padx=6)
         ttk.Button(btn, text="Mở thư mục video xuất",
                    command=lambda: open_path(os.path.join(self.proj.get(), "4_video_xuat"))).pack(side="right")
+        ttk.Button(btn, text="Xem vùng an toàn", command=self.show_zones).pack(side="right", padx=6)
 
         self.prog = ttk.Progressbar(self, mode="determinate")
         self.prog.pack(fill="x", padx=10)
@@ -644,6 +645,25 @@ class App(tk.Tk):
         for iid in self.tree.selection():
             j = self.jobs[int(iid) - 1]
             open_path(j["out"] if os.path.exists(j["out"]) else j["intro"])
+
+    def show_zones(self):
+        """Ve 5 vung an toan len video da lam xong (dong dang chon) va mo anh ra xem."""
+        done = [self.jobs[int(i) - 1]["out"] for i in self.tree.selection()
+                if os.path.exists(self.jobs[int(i) - 1]["out"])]
+        if not done:
+            messagebox.showinfo(APP_NAME, "Chọn một video đã làm xong (chữ xanh) trong danh sách, rồi bấm lại.")
+            return
+        png = os.path.join(tempfile.gettempdir(), "PODVideoTool_vung_an_toan.png")
+        self.config(cursor="watch")
+        self.update_idletasks()
+        try:
+            build_video.zone_preview(done[0], png)
+            open_path(png)
+            self.say("Đỏ = bị giao diện app che. Viền xanh dương = phần còn thấy trên bảng tin (4:5).")
+        except Exception as e:     # noqa: BLE001
+            messagebox.showerror(APP_NAME, f"Không vẽ được vùng an toàn:\n{e}")
+        finally:
+            self.config(cursor="")
 
     # ---------- render ----------
     def start(self, selected_only):

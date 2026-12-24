@@ -15,6 +15,7 @@
 - Phân biệt lời nói với lời bài hát trong clip intro; chỗ không chắc được đánh dấu "Nên nghe lại", đổi được ở ô "Tiếng intro".
 - Tìm và xoá logo cố định, giữ trọn khuôn mặt trong khung.
 - Nhắc khi hook quá dài, sáo hoặc chung chung.
+- Xếp hook, khuôn mặt và phụ đề theo vùng an toàn của TikTok, Reels, Shorts và khung 4:5 trên bảng tin; nút "Xem vùng an toàn" vẽ các vùng lên video đã làm để kiểm tra.
 - Bật để tool gắn chữ hook, hoặc chọn "Giữ nguyên khung" để chừa chỗ phía trên và tự chèn.
 - Chạy trên máy, không cần mạng.
 
